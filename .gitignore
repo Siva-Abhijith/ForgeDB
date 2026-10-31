@@ -1,0 +1,17 @@
+
+# CMake build output
+build/
+
+# Compiled executables
+forgedb
+
+# Local database files
+*.fdb
+*.db
+
+# Local persistent ID counter
+next_id.txt
+
+# Temporary and editor files
+*.tmp
+.vscode/
