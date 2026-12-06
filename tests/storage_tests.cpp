@@ -6,6 +6,20 @@
 
 using namespace std;
 
+
+// Simulates a disk that allows reads but rejects every write
+class FailingWriteDiskManager : public DiskManager {
+public:
+    // Reuse the original DiskManager constructor
+    using DiskManager::DiskManager;
+
+    // Simulate a failed disk write
+    void writePage(uint32_t pageId, const char* data) override {
+        throw runtime_error("Simulated disk write failure");
+    }
+};
+
+
 int main()
 {
     // Test 1: A new page should start empty
@@ -273,6 +287,206 @@ int main()
             return 1;
         }
     }
+    
+    // Test 8: A failed disk read must not corrupt the buffer pool
+    {
+        // Open the temporary database containing valid pages
+        DiskManager disk(testFile);
+
+        // Create a pool that can hold only one page
+        BufferPoolManager pool(1, disk);
+
+        // Load page zero into the only available frame
+        PageBuffer* originalPage = pool.fetchPage(0);
+
+        if (originalPage == nullptr) {
+            cerr << "FAIL: Could not load original page\n";
+            return 1;
+        }
+
+        // Remember the original page contents
+        Page originalContents;
+
+        if (!deserializePage(*originalPage, originalContents)) {
+            cerr << "FAIL: Could not deserialize original page\n";
+            return 1;
+        }
+
+        // Request a page that does not exist on disk
+        bool readFailed = false;
+
+        try {
+            pool.fetchPage(99);
+        }
+        catch (const runtime_error&) {
+            // The expected disk read failure occurred
+            readFailed = true;
+        }
+
+        // Confirm that the missing page really caused an error
+        if (!readFailed) {
+            cerr << "FAIL: Missing page did not cause a read error\n";
+            return 1;
+        }
+
+        // The original page should still occupy the only frame
+        if (pool.getUsedFrameCount() != 1) {
+            cerr << "FAIL: Buffer pool state changed after failed read\n";
+            return 1;
+        }
+
+        // Fetch the original page again
+        PageBuffer* recoveredPage = pool.fetchPage(0);
+
+        // It should return the same cached memory frame
+        if (recoveredPage != originalPage) {
+            cerr << "FAIL: Original page was lost after failed read\n";
+            return 1;
+        }
+
+        // Verify that the original page contents are unchanged
+        Page recoveredContents;
+
+        if (!deserializePage(*recoveredPage, recoveredContents)) {
+            cerr << "FAIL: Could not deserialize recovered page\n";
+            return 1;
+        }
+
+        if (recoveredContents.header.recordCount !=
+            originalContents.header.recordCount) {
+            cerr << "FAIL: Original page contents were changed\n";
+            return 1;
+        }
+
+        // Confirm that the original page is still accessible
+        if (!recoveredContents.readRecord(0, record)) {
+            cerr << "FAIL: Could not read recovered record\n";
+            return 1;
+        }
+
+        // Test 7 previously saved this updated record to page zero
+        if (record.id != 99 || string(record.name) != "UpdatedData") {
+            cerr << "FAIL: Recovered page contains incorrect data\n";
+            return 1;
+        }
+    }
+    
+    // Test 9: A failed disk write must not remove a dirty cached page
+    {
+        const string failureTestFile = "write_failure_test.db";
+
+        // Prepare two valid pages using the normal disk manager
+        {
+            DiskManager normalDisk(failureTestFile);
+
+            Page firstPage;
+            firstPage.insertRecord(101, "DirtyPage");
+
+            Page secondPage;
+            secondPage.insertRecord(102, "NextPage");
+
+            PageBuffer firstBuffer = serializePage(firstPage);
+            PageBuffer secondBuffer = serializePage(secondPage);
+
+            normalDisk.writePage(0, firstBuffer.data());
+            normalDisk.writePage(1, secondBuffer.data());
+        }
+
+        // Use a disk manager that deliberately rejects writes
+        FailingWriteDiskManager failingDisk(failureTestFile);
+
+        // Create a pool with room for only one page
+        BufferPoolManager pool(1, failingDisk);
+
+        // Load page zero
+        PageBuffer* originalPage = pool.fetchPage(0);
+
+        if (originalPage == nullptr) {
+            cerr << "FAIL: Could not load original page\n";
+            remove(failureTestFile.c_str());
+            return 1;
+        }
+
+        // Modify the cached page
+        Page modifiedPage;
+        modifiedPage.insertRecord(999, "UnsavedData");
+        *originalPage = serializePage(modifiedPage);
+
+        // Mark page zero as dirty
+        if (!pool.markDirty(0)) {
+            cerr << "FAIL: Could not mark original page dirty\n";
+            remove(failureTestFile.c_str());
+            return 1;
+        }
+
+        // Request page one, forcing eviction of page zero
+        bool writeFailed = false;
+
+        try {
+            pool.fetchPage(1);
+        }
+        catch (const runtime_error&) {
+            // The simulated write failure is expected
+            writeFailed = true;
+        }
+
+        // Verify that the simulated write failure occurred
+        if (!writeFailed) {
+            cerr << "FAIL: Disk write failure was not triggered\n";
+            remove(failureTestFile.c_str());
+            return 1;
+        }
+
+        // The original page must still occupy the frame
+        if (pool.getUsedFrameCount() != 1) {
+            cerr << "FAIL: Buffer pool lost its occupied frame\n";
+            remove(failureTestFile.c_str());
+            return 1;
+        }
+
+        // The original page must still be cached
+        PageBuffer* recoveredPage = pool.fetchPage(0);
+
+        if (recoveredPage != originalPage) {
+            cerr << "FAIL: Original page was lost after write failure\n";
+            remove(failureTestFile.c_str());
+            return 1;
+        }
+
+        // The page must still be marked dirty
+        if (!pool.markDirty(0)) {
+            cerr << "FAIL: Original page is no longer cached\n";
+            remove(failureTestFile.c_str());
+            return 1;
+        }
+
+        // Verify that the unsaved changes remain in memory
+        Page recoveredContents;
+
+        if (!deserializePage(*recoveredPage, recoveredContents)) {
+            cerr << "FAIL: Could not deserialize recovered page\n";
+            remove(failureTestFile.c_str());
+            return 1;
+        }
+
+        if (!recoveredContents.readRecord(0, record)) {
+            cerr << "FAIL: Could not read recovered record\n";
+            remove(failureTestFile.c_str());
+            return 1;
+        }
+
+        if (record.id != 999 || string(record.name) != "UnsavedData") {
+            cerr << "FAIL: Dirty page contents were lost\n";
+            remove(failureTestFile.c_str());
+            return 1;
+        }
+
+        // Remove the isolated test database
+        if (remove(failureTestFile.c_str()) != 0) {
+            cerr << "WARNING: Could not remove write failure test file\n";
+        }
+    }
+
 
     // Remove the temporary database file after all tests finish
     if (remove(testFile.c_str()) != 0)

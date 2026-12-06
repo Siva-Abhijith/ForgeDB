@@ -31,18 +31,23 @@ PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
         }
     }
 
-    // If every frame is occupied, evict the oldest page
-    if (frameIndex == frames.size()) {
+    // Check whether the pool is completely full
+    bool needsEviction = (frameIndex == frames.size());
+
+    // Store the victim information without removing it yet
+    uint32_t victimPageId = 0;
+
+    if (needsEviction) {
 
         // A zero-sized pool cannot hold any pages
         if (fifoOrder.empty()) {
             return nullptr;
         }
 
-        // Identify the page that entered the pool first
-        uint32_t victimPageId = fifoOrder.front();
+        // Identify the oldest cached page
+        victimPageId = fifoOrder.front();
 
-        // Find the frame containing the oldest page
+        // Find the frame containing that page
         auto victim = pageTable.find(victimPageId);
 
         if (victim == pageTable.end()) {
@@ -50,9 +55,19 @@ PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
         }
 
         frameIndex = victim->second;
+    }
+
+    // Load the requested page into temporary memory first
+    // If this read fails, the existing cache remains unchanged
+    PageBuffer loadedData{};
+    diskManager.readPage(pageId, loadedData.data());
+
+    // Only now is it safe to save and remove the victim
+    if (needsEviction) {
+
         BufferFrame& victimFrame = frames[frameIndex];
 
-        // Save changes before reusing a dirty frame
+        // Save the victim if it contains unsaved changes
         if (victimFrame.isDirty) {
             diskManager.writePage(
                 victimFrame.pageId,
@@ -60,31 +75,27 @@ PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
             );
         }
 
-        // Remove the old page from the cache structures
+        // Remove the victim from the cache structures
         pageTable.erase(victimPageId);
         fifoOrder.pop_front();
     }
 
-    // Load the requested page into a temporary buffer first
-    PageBuffer loadedData{};
-
-    // If reading fails, avoid replacing the frame's existing contents
-    diskManager.readPage(pageId, loadedData.data());
-
-    // Store the loaded bytes in the selected frame
+    // Store the newly loaded page in the selected frame
     BufferFrame& frame = frames[frameIndex];
+
     frame.data = loadedData;
     frame.pageId = pageId;
     frame.isValid = true;
     frame.isDirty = false;
 
-    // Record the page's frame and its arrival order
+    // Register the new page in the cache
     pageTable[pageId] = frameIndex;
     fifoOrder.push_back(pageId);
 
-    // Return access to the cached page bytes
+    // Return the newly loaded page
     return &frame.data;
 }
+
 
 // Marks a cached page as modified
 bool BufferPoolManager::markDirty(uint32_t pageId) {
