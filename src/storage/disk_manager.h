@@ -8,6 +8,9 @@ using namespace std;  // Lets us use string instead of std::string
 
 class DiskManager {
 public:
+    // Return the number of complete pages currently stored on disk.
+    uint32_t getPageCount() const;
+    
     // Stores the database filename
     explicit DiskManager(const string& filename);
 
