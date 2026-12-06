@@ -3,6 +3,7 @@
 #include "../src/storage/page.h"         // Provides Page and serialization functions
 #include "../src/storage/disk_manager.h" // Provides DiskManager
 #include "../src/storage/buffer_pool_manager.h" // Provides BufferPoolManager
+#include <cassert>  // Provides the assert() macro used by our tests.
 
 using namespace std;
 
@@ -487,7 +488,267 @@ int main()
         }
     }
 
+    // Test 10: Flushing one dirty page saves its updated contents to disk.
+    {
+        string filename = "flush_page_test.db";
 
+        // Prepare a page on disk.
+        DiskManager disk(filename);
+
+        Page page;
+        page.insertRecord(201, "OriginalData");
+
+        PageBuffer buffer = serializePage(page);
+        disk.writePage(0, buffer.data());
+
+        // Load the page into the buffer pool.
+        BufferPoolManager bpm(1, disk);
+        PageBuffer* cachedPage = bpm.fetchPage(0);
+
+        // Modify the cached page.
+        Page updatedPage;
+        updatedPage.insertRecord(202, "FlushedData");
+        *cachedPage = serializePage(updatedPage);
+
+        // Mark the page as dirty and flush it.
+        assert(bpm.markDirty(0));
+        assert(bpm.flushPage(0));
+
+        // Read directly from disk to verify the update.
+        PageBuffer diskBuffer{};
+        disk.readPage(0, diskBuffer.data());
+
+        Page diskPage;
+        assert(deserializePage(diskBuffer, diskPage));
+
+        Record result;
+        assert(diskPage.readRecord(0, result));
+        assert(result.id == 202);
+        assert(string(result.name) == "FlushedData");
+
+        remove(filename.c_str());
+    }
+
+    // Test 11: Flushing a page that is not cached returns false.
+    {
+        DiskManager disk("flush_missing_test.db");
+        BufferPoolManager bpm(1, disk);
+
+        assert(!bpm.flushPage(99));
+
+        remove("flush_missing_test.db");
+    }
+    // Test 12: flushAll saves every dirty page.
+    {
+        string filename = "flush_all_test.db";
+        DiskManager disk(filename);
+
+        // Prepare two pages on disk.
+        Page firstPage;
+        firstPage.insertRecord(301, "FirstPage");
+
+        Page secondPage;
+        secondPage.insertRecord(302, "SecondPage");
+
+        PageBuffer firstBuffer = serializePage(firstPage);
+        PageBuffer secondBuffer = serializePage(secondPage);
+
+        disk.writePage(0, firstBuffer.data());
+        disk.writePage(1, secondBuffer.data());
+
+        // Load both pages into the buffer pool.
+        BufferPoolManager bpm(2, disk);
+
+        PageBuffer* firstCached = bpm.fetchPage(0);
+        PageBuffer* secondCached = bpm.fetchPage(1);
+
+        // Modify both cached pages.
+        Page updatedFirst;
+        updatedFirst.insertRecord(401, "UpdatedFirst");
+
+        Page updatedSecond;
+        updatedSecond.insertRecord(402, "UpdatedSecond");
+
+        *firstCached = serializePage(updatedFirst);
+        *secondCached = serializePage(updatedSecond);
+
+        assert(bpm.markDirty(0));
+        assert(bpm.markDirty(1));
+
+        // Flush every dirty page.
+        bpm.flushAll();
+
+        // Verify the first page on disk.
+        PageBuffer checkBuffer{};
+        disk.readPage(0, checkBuffer.data());
+
+        Page checkPage;
+        assert(deserializePage(checkBuffer, checkPage));
+
+        Record result;
+        assert(checkPage.readRecord(0, result));
+        assert(result.id == 401);
+        assert(string(result.name) == "UpdatedFirst");
+
+        // Verify the second page on disk.
+        disk.readPage(1, checkBuffer.data());
+
+        assert(deserializePage(checkBuffer, checkPage));
+        assert(checkPage.readRecord(0, result));
+        assert(result.id == 402);
+        assert(string(result.name) == "UpdatedSecond");
+
+        remove(filename.c_str());
+    }
+
+    // Test 13: A failed flushPage keeps the page dirty and cached.
+    {
+        string filename = "flush_failure_test.db";
+
+        // Prepare a valid page using the normal disk manager.
+        {
+            DiskManager disk(filename);
+
+            Page page;
+            page.insertRecord(501, "OriginalData");
+
+            PageBuffer buffer = serializePage(page);
+            disk.writePage(0, buffer.data());
+        }
+
+        // Use a disk manager that simulates write failures.
+        FailingWriteDiskManager failingDisk(filename);
+        BufferPoolManager bpm(1, failingDisk);
+
+        PageBuffer* cachedPage = bpm.fetchPage(0);
+
+        // Modify the cached page.
+        Page updatedPage;
+        updatedPage.insertRecord(502, "UnsavedData");
+        *cachedPage = serializePage(updatedPage);
+
+        assert(bpm.markDirty(0));
+
+        // Attempt to flush and catch the expected failure.
+        bool writeFailed = false;
+
+        try {
+            bpm.flushPage(0);
+        }
+        catch (const runtime_error&) {
+            writeFailed = true;
+        }
+
+        assert(writeFailed);
+
+        // The page must still be cached with its modified contents.
+        PageBuffer* cachedAgain = bpm.fetchPage(0);
+        assert(cachedAgain == cachedPage);
+
+        Page checkPage;
+        assert(deserializePage(*cachedAgain, checkPage));
+
+        Record result;
+        assert(checkPage.readRecord(0, result));
+        assert(result.id == 502);
+        assert(string(result.name) == "UnsavedData");
+
+        // Try flushing again. It should fail again because the page remains dirty.
+        writeFailed = false;
+
+        try {
+            bpm.flushPage(0);
+        }
+        catch (const runtime_error&) {
+            writeFailed = true;
+        }
+
+        assert(writeFailed);
+
+        remove(filename.c_str());
+    }
+    // Test 14: A failed flushAll preserves dirty pages.
+    {
+        string filename = "flush_all_failure_test.db";
+
+        // Prepare two pages using the normal disk manager.
+        {
+            DiskManager disk(filename);
+
+            Page firstPage;
+            firstPage.insertRecord(601, "FirstOriginal");
+
+            Page secondPage;
+            secondPage.insertRecord(602, "SecondOriginal");
+
+            PageBuffer firstBuffer = serializePage(firstPage);
+            PageBuffer secondBuffer = serializePage(secondPage);
+
+            disk.writePage(0, firstBuffer.data());
+            disk.writePage(1, secondBuffer.data());
+        }
+
+        // Use the disk manager that simulates write failures.
+        FailingWriteDiskManager failingDisk(filename);
+        BufferPoolManager bpm(2, failingDisk);
+
+        PageBuffer* firstCached = bpm.fetchPage(0);
+        PageBuffer* secondCached = bpm.fetchPage(1);
+
+        // Modify both pages.
+        Page updatedFirst;
+        updatedFirst.insertRecord(701, "FirstUpdated");
+
+        Page updatedSecond;
+        updatedSecond.insertRecord(702, "SecondUpdated");
+
+        *firstCached = serializePage(updatedFirst);
+        *secondCached = serializePage(updatedSecond);
+
+        assert(bpm.markDirty(0));
+        assert(bpm.markDirty(1));
+
+        // Attempt to flush all pages.
+        bool writeFailed = false;
+
+        try {
+            bpm.flushAll();
+        }
+        catch (const runtime_error&) {
+            writeFailed = true;
+        }
+
+        assert(writeFailed);
+
+        // Both pages should still be cached.
+        assert(bpm.fetchPage(0) == firstCached);
+        assert(bpm.fetchPage(1) == secondCached);
+
+        // Both should still be dirty, so flushing either must fail again.
+        writeFailed = false;
+
+        try {
+            bpm.flushPage(0);
+        }
+        catch (const runtime_error&) {
+            writeFailed = true;
+        }
+
+        assert(writeFailed);
+
+        writeFailed = false;
+
+        try {
+            bpm.flushPage(1);
+        }
+        catch (const runtime_error&) {
+            writeFailed = true;
+        }
+
+        assert(writeFailed);
+
+        remove(filename.c_str());
+    }
     // Remove the temporary database file after all tests finish
     if (remove(testFile.c_str()) != 0)
     {

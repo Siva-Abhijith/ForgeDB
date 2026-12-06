@@ -27,6 +27,14 @@ public:
     // Marks a cached page as modified
     bool markDirty(uint32_t pageId);
 
+    // Save one cached page to disk.
+    // Returns false if the page is not currently cached.
+    // Returns true if it is already clean or was saved successfully.
+    bool flushPage(uint32_t pageId);
+
+    // Save every dirty page currently held in the buffer pool.
+    void flushAll();
+
     // Returns the configured number of frames
     size_t getPoolSize() const;
 

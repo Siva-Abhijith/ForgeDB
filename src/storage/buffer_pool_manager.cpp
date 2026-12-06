@@ -132,3 +132,48 @@ size_t BufferPoolManager::getUsedFrameCount() const {
 
     return usedFrames;
 }
+
+bool BufferPoolManager::flushPage(uint32_t pageId) {
+    // Find the page in the buffer pool.
+    auto found = pageTable.find(pageId);
+
+    // A page that is not cached cannot be flushed.
+    if (found == pageTable.end()) {
+        return false;
+    }
+
+    // Get the frame containing the page.
+    BufferFrame& frame = frames[found->second];
+
+    // No disk write is needed if the page is already clean.
+    if (!frame.isDirty) {
+        return true;
+    }
+
+    // Write the page to disk.
+    // If this throws an exception, the page remains dirty.
+    diskManager.writePage(frame.pageId, frame.data.data());
+
+    // Mark clean only after the write succeeds.
+    frame.isDirty = false;
+
+    return true;
+}
+
+void BufferPoolManager::flushAll() {
+    // Visit every frame in the buffer pool.
+    for (BufferFrame& frame : frames) {
+
+        // Ignore unused frames and pages that are already clean.
+        if (!frame.isValid || !frame.isDirty) {
+            continue;
+        }
+
+        // Save the page to disk.
+        // If this fails, the exception propagates and this page stays dirty.
+        diskManager.writePage(frame.pageId, frame.data.data());
+
+        // Mark clean only after a successful write.
+        frame.isDirty = false;
+    }
+}
