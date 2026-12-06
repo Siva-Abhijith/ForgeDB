@@ -44,7 +44,8 @@ struct Page {
         return true;
     }
 
-    bool readRecord(uint32_t index, Record& result) {
+    // Read a record without modifying the page.
+    bool readRecord(uint32_t index, Record& result) const {
         if (index >= header.recordCount) {
             return false;
         }
