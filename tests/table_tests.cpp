@@ -1,10 +1,10 @@
 
 #include <bits/stdc++.h>
-#include "storage/table.h"
+#include "storage/database.h"
 
 using namespace std;
 
-// Checks a condition and stops the test if it fails.
+// Checks whether a test condition succeeds.
 void check(bool condition, const string& message) {
     if (!condition) {
         throw runtime_error(message);
@@ -12,36 +12,33 @@ void check(bool condition, const string& message) {
 }
 
 int main() {
-
     const string databaseFile = "table_test.db";
-    const string counterFile = "table_test_ids.txt";
+    const string catalogFile = "table_test_catalog.fdb";
 
     // Remove leftovers from previous successful test runs.
     remove(databaseFile.c_str());
-    remove(counterFile.c_str());
+    remove(catalogFile.c_str());
+    remove("users_ids.txt");
 
     try {
-
-        DiskManager db(databaseFile);
-
         int firstId = -1;
         int lastId = -1;
 
-        // First session: insert and inspect records.
+        // First session: create a table and insert multiple pages.
         {
-            Table users(db, 1, counterFile);
+            Database database(databaseFile, catalogFile);
 
-            // Insert enough records to require multiple pages.
+            check(database.createTable("users"),
+                  "Could not create users table");
+
+            auto users = database.openTable("users");
+
             for (uint32_t i = 0; i < MAX_RECORDS + 10; i++) {
-
                 int assignedId;
-
                 string name = "User_" + to_string(i);
 
-                check(
-                    users.insertRecord(name, assignedId),
-                    "Record insertion failed"
-                );
+                check(users->insertRecord(name, assignedId),
+                      "Record insertion failed");
 
                 if (i == 0) {
                     firstId = assignedId;
@@ -50,103 +47,79 @@ int main() {
                 lastId = assignedId;
             }
 
-            check(
-                users.getPageCount() >= 2,
-                "Multiple pages were not created"
-            );
+            check(users->getPageCount() >= 2,
+                  "Multiple pages were not created");
 
-            check(
-                users.getRecordCount() == MAX_RECORDS + 10,
-                "Incorrect record count"
-            );
+            check(users->getRecordCount() == MAX_RECORDS + 10,
+                  "Incorrect record count");
 
             Record result;
 
-            check(
-                users.findRecord(firstId, result),
-                "Could not find first record"
-            );
+            check(users->findRecord(firstId, result),
+                  "Could not find first record");
 
-            check(
-                users.findRecord(lastId, result),
-                "Could not find last record"
-            );
+            check(users->findRecord(lastId, result),
+                  "Could not find last record");
 
             cout << "[PASS] Multi-page insertion and search\n";
         }
 
-        // Second session: reopen the database and verify persistence.
+        // Second session: reopen the database and test persistence.
         {
-            Table users(db, 1, counterFile);
+            Database database(databaseFile, catalogFile);
 
-            check(
-                users.getRecordCount() == MAX_RECORDS + 10,
-                "Records did not persist after restart"
-            );
+            auto users = database.openTable("users");
+
+            check(users->getRecordCount() == MAX_RECORDS + 10,
+                  "Records did not persist after restart");
 
             Record result;
 
-            check(
-                users.findRecord(firstId, result),
-                "First record did not persist"
-            );
+            check(users->findRecord(firstId, result),
+                  "First record did not persist");
 
-            check(
-                users.findRecord(lastId, result),
-                "Last record did not persist"
-            );
+            check(users->findRecord(lastId, result),
+                  "Last record did not persist");
 
-            // Delete a record from the last page.
-            check(
-                users.deleteRecord(lastId),
-                "Could not delete last record"
-            );
+            check(users->deleteRecord(lastId),
+                  "Could not delete last record");
 
-            check(
-                !users.findRecord(lastId, result),
-                "Deleted record still exists"
-            );
+            check(!users->findRecord(lastId, result),
+                  "Deleted record still exists");
 
-            check(
-                users.getRecordCount() == MAX_RECORDS + 9,
-                "Incorrect count after deletion"
-            );
+            check(users->getRecordCount() == MAX_RECORDS + 9,
+                  "Incorrect record count after deletion");
 
             cout << "[PASS] Persistence and deletion\n";
         }
 
-        // Third session: verify that deletion also persists.
+        // Third session: verify that deletion survives another restart.
         {
-            Table users(db, 1, counterFile);
+            Database database(databaseFile, catalogFile);
+
+            auto users = database.openTable("users");
 
             Record result;
 
-            check(
-                !users.findRecord(lastId, result),
-                "Deleted record returned after restart"
-            );
+            check(!users->findRecord(lastId, result),
+                  "Deleted record returned after restart");
 
-            check(
-                users.getRecordCount() == MAX_RECORDS + 9,
-                "Incorrect record count after restart"
-            );
+            check(users->getRecordCount() == MAX_RECORDS + 9,
+                  "Incorrect count after restart");
 
             cout << "[PASS] Deletion persistence\n";
         }
 
-        // Clean up the isolated test database.
+        // Remove isolated test files.
         remove(databaseFile.c_str());
-        remove(counterFile.c_str());
+        remove(catalogFile.c_str());
+        remove("users_ids.txt");
 
         cout << "\nAll table tests passed.\n";
-
         return 0;
     }
     catch (const exception& error) {
-
         cerr << "\n[FAIL] " << error.what() << '\n';
-
-        // Keep test files after failure so the problem can be investigated.
         return 1;
     }
 }

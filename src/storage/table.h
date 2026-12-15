@@ -4,25 +4,28 @@
 #include <bits/stdc++.h>
 #include "page.h"
 #include "disk_manager.h"
+#include "catalog.h"
 
 using namespace std;
 
 class Table {
 private:
     DiskManager& db;
+    Catalog& catalog;
+
+    string tableName;
+    string nextIdFile;
 
     int nextId = 1;
 
-    // Stores the path of this table's ID counter.
-    string nextIdFile;
-
-    // Stores loaded pages and their corresponding disk page IDs.
     vector<Page> pages;
     vector<uint32_t> pageIds;
 
     // Saves the next available record ID.
     void saveNextId(int id) {
-        ofstream file(nextIdFile, ios::trunc);
+        string temporaryFile = nextIdFile + ".tmp";
+
+        ofstream file(temporaryFile, ios::trunc);
 
         if (!file.is_open()) {
             throw runtime_error("Could not save next ID");
@@ -33,6 +36,12 @@ private:
 
         if (!file) {
             throw runtime_error("Failed to write next ID");
+        }
+
+        file.close();
+
+        if (rename(temporaryFile.c_str(), nextIdFile.c_str()) != 0) {
+            throw runtime_error("Could not replace ID counter file");
         }
     }
 
@@ -72,28 +81,27 @@ private:
         return false;
     }
 
-public:
+    // Loads only the pages assigned to this table.
+    void loadPages() {
+        TableInfo info;
 
-    // Loads existing pages and restores the next record ID.
-    Table(
-        DiskManager& database,
-        uint32_t id = 1,
-        const string& counterFile = "next_id.txt"
-    ) : db(database), nextIdFile(counterFile) {
+        if (!catalog.getTable(tableName, info)) {
+            throw runtime_error("Table does not exist: " + tableName);
+        }
+
+        pages.clear();
+        pageIds = info.pageIds;
 
         uint32_t diskPageCount = db.getPageCount();
 
-        pages.clear();
-        pageIds.clear();
-
-        // Load every existing table page from disk.
-        for (uint32_t currentPageId = id;
-             currentPageId < diskPageCount;
-             currentPageId++) {
+        for (uint32_t pageId : pageIds) {
+            if (pageId >= diskPageCount) {
+                throw runtime_error("Table references a missing disk page");
+            }
 
             PageBuffer buffer{};
 
-            db.readPage(currentPageId, buffer.data());
+            db.readPage(pageId, buffer.data());
 
             Page loadedPage;
 
@@ -102,60 +110,73 @@ public:
             }
 
             pages.push_back(loadedPage);
-            pageIds.push_back(currentPageId);
         }
 
-        // Create an empty page if the table has no pages yet.
         if (pages.empty()) {
-            pages.push_back(Page());
-            pageIds.push_back(id);
+            throw runtime_error("Table has no allocated pages");
         }
+    }
 
-        // Find the highest existing record ID.
+    // Restores the next available record ID.
+    void restoreNextId() {
+        int highestNextId = 1;
         Record record;
 
         for (const Page& currentPage : pages) {
             for (uint32_t i = 0;
-                 i < currentPage.header.recordCount;
-                 i++) {
+                 i < currentPage.header.recordCount; i++) {
 
-                if (currentPage.readRecord(i, record) &&
-                    record.id >= nextId) {
-
-                    if (record.id < INT_MAX) {
-                        nextId = record.id + 1;
-                    } else {
-                        nextId = INT_MAX;
+                if (currentPage.readRecord(i, record)) {
+                    if (record.id == INT_MAX) {
+                        highestNextId = INT_MAX;
+                    }
+                    else if (record.id >= highestNextId) {
+                        highestNextId = record.id + 1;
                     }
                 }
             }
         }
 
-        // Restore the saved ID counter if it is ahead.
         int storedNextId;
 
         if (loadNextId(storedNextId)) {
-            if (storedNextId > nextId) {
-                nextId = storedNextId;
-            }
-        } else {
+            nextId = max(highestNextId, storedNextId);
+        }
+        else {
+            nextId = highestNextId;
             saveNextId(nextId);
         }
 
-        // Avoid reusing an ID that already exists.
+        // Avoid reusing an ID already present in the table.
         while (nextId < INT_MAX && idExists(nextId)) {
             nextId++;
         }
     }
 
-    // Inserts a record into the first page with available space.
+public:
+
+    // Opens an existing table using its catalog entry.
+    Table(
+        DiskManager& database,
+        Catalog& databaseCatalog,
+        const string& name,
+        const string& counterFile
+    ) : db(database),
+        catalog(databaseCatalog),
+        tableName(name),
+        nextIdFile(counterFile) {
+
+        loadPages();
+        restoreNextId();
+    }
+
+    // Inserts a record into an available page.
     bool insertRecord(const string& name, int& assignedId) {
 
         if (nextId == INT_MAX) {
             return false;
         }
 
-        // Find an unused ID.
         while (idExists(nextId)) {
             if (nextId == INT_MAX - 1) {
                 return false;
@@ -164,7 +185,7 @@ public:
             nextId++;
         }
 
-        // Find a page with free space.
+        // Find the first page with available space.
         size_t targetIndex = pages.size();
 
         for (size_t i = 0; i < pages.size(); i++) {
@@ -180,17 +201,13 @@ public:
         uint32_t targetPageId;
 
         if (creatingNewPage) {
+            // Allocate a page after the current database file.
             updatedPage = Page();
-
-            targetPageId = db.getPageCount();
-
-            // Prevent reuse of an existing page ID.
-            if (!pageIds.empty() &&
-                targetPageId <= pageIds.back()) {
-
-                targetPageId = pageIds.back() + 1;
-            }
-        } else {
+            
+            // Ask the catalog for a page ID not owned by another table.
+            targetPageId = catalog.allocatePageId(db.getPageCount());       
+        }
+        else {
             updatedPage = pages[targetIndex];
             targetPageId = pageIds[targetIndex];
         }
@@ -201,68 +218,73 @@ public:
             return false;
         }
 
-        // Save the next ID before writing the page.
-        saveNextId(idToInsert + 1);
-
-        nextId = idToInsert + 1;
-
-        // Persist the updated page.
+        // Persist the new page contents first.
         PageBuffer buffer = serializePage(updatedPage);
-
         db.writePage(targetPageId, buffer.data());
 
-        // Update the in-memory table only after the disk write succeeds.
+        // Register the page only after its contents are written.
         if (creatingNewPage) {
+            if (!catalog.addPage(tableName, targetPageId)) {
+                throw runtime_error("Could not register new table page");
+            }
+
             pages.push_back(updatedPage);
             pageIds.push_back(targetPageId);
-        } else {
+        }
+        else {
             pages[targetIndex] = updatedPage;
         }
+
+        // Save the next ID after the record has been persisted.
+        if (idToInsert == INT_MAX - 1) {
+            nextId = INT_MAX;
+        }
+        else {
+            nextId = idToInsert + 1;
+        }
+
+        saveNextId(nextId);
 
         assignedId = idToInsert;
 
         return true;
     }
 
-    // Displays every record sorted by ID.
+    // Prints all records in ascending ID order.
     void printAll() const {
-
-        vector<Record> sortedRecords;
+        vector<Record> records;
         Record record;
 
         for (const Page& currentPage : pages) {
             for (uint32_t i = 0;
-                 i < currentPage.header.recordCount;
-                 i++) {
+                 i < currentPage.header.recordCount; i++) {
 
                 if (currentPage.readRecord(i, record)) {
-                    sortedRecords.push_back(record);
+                    records.push_back(record);
                 }
             }
         }
 
         sort(
-            sortedRecords.begin(),
-            sortedRecords.end(),
+            records.begin(),
+            records.end(),
             [](const Record& a, const Record& b) {
                 return a.id < b.id;
             }
         );
 
-        for (const Record& item : sortedRecords) {
+        for (const Record& item : records) {
             cout << item.id << " - " << item.name << '\n';
         }
 
-        cout << "Total records: " << sortedRecords.size() << '\n';
+        cout << "Total records: " << records.size() << '\n';
     }
 
-    // Finds a record by its ID.
+    // Searches for a record by ID.
     bool findRecord(int id, Record& result) const {
-
         for (const Page& currentPage : pages) {
             for (uint32_t i = 0;
-                 i < currentPage.header.recordCount;
-                 i++) {
+                 i < currentPage.header.recordCount; i++) {
 
                 if (currentPage.readRecord(i, result) &&
                     result.id == id) {
@@ -274,9 +296,8 @@ public:
         return false;
     }
 
-    // Deletes a record and rewrites its page without that record.
+    // Deletes a record and persists the updated page.
     bool deleteRecord(int id) {
-
         for (size_t pageIndex = 0;
              pageIndex < pages.size();
              pageIndex++) {
@@ -286,8 +307,7 @@ public:
             bool found = false;
 
             for (uint32_t i = 0;
-                 i < pages[pageIndex].header.recordCount;
-                 i++) {
+                 i < pages[pageIndex].header.recordCount; i++) {
 
                 if (!pages[pageIndex].readRecord(i, record)) {
                     continue;
@@ -317,14 +337,13 @@ public:
         return false;
     }
 
-    // Reports how many pages this table currently uses.
+    // Returns the number of pages owned by this table.
     size_t getPageCount() const {
         return pages.size();
     }
 
-    // Reports how many records are currently stored.
+    // Returns the number of records in this table.
     size_t getRecordCount() const {
-
         size_t total = 0;
 
         for (const Page& currentPage : pages) {
@@ -332,5 +351,10 @@ public:
         }
 
         return total;
+    }
+
+    // Returns this table's name.
+    string getName() const {
+        return tableName;
     }
 };

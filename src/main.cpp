@@ -1,111 +1,146 @@
 
 #include <bits/stdc++.h>
-#include "storage/table.h"
+#include "storage/database.h"
 
 using namespace std;
 
-int main()
-{
-    try
-    {
-        DiskManager db("database.fdb");
-        Table users(db);
+int main() {
+    try {
+        // Open the database and its table catalog.
+        Database database("database_test.db", "catalog_test.fdb");
 
-        cout << "ForgeDB - Users Table\n";
-        while (true)
-        {
-            cout << "\n1. Insert record\n";
-            cout << "2. Show all records\n";
-            cout << "3. Find record by ID\n";
-            cout << "4. Delete record by ID\n";
-            cout << "5. Exit\n";
+        cout << "============================\n";
+        cout << "       ForgeDB Database\n";
+        cout << "============================\n";
+
+        while (true) {
+            cout << "\n1. Create table\n";
+            cout << "2. List tables\n";
+            cout << "3. Insert record\n";
+            cout << "4. Show all records\n";
+            cout << "5. Find record by ID\n";
+            cout << "6. Delete record by ID\n";
+            cout << "7. Exit\n";
             cout << "Choose: ";
 
             int choice;
-            if (!(cin >> choice))
-            {
+
+            if (!(cin >> choice)) {
                 break;
             }
 
-            if (choice == 1)
-            {
+            if (choice == 1) {
+                string tableName;
+
+                cout << "Enter table name: ";
+                cin >> tableName;
+
+                if (database.createTable(tableName)) {
+                    cout << "Table created successfully.\n";
+                } else {
+                    cout << "Table already exists.\n";
+                }
+            }
+            else if (choice == 2) {
+                database.listTables();
+            }
+            else if (choice == 3) {
+                string tableName;
                 string name;
                 int assignedId;
 
-                cout << "Enter name: ";
+                cout << "Enter table name: ";
+                cin >> tableName;
+
+                cout << "Enter record name: ";
                 getline(cin >> ws, name);
 
-                if (users.insertRecord(name, assignedId))
-                {
+                auto table = database.openTable(tableName);
+
+                if (table->insertRecord(name, assignedId)) {
                     cout << "Record inserted with ID: "
                          << assignedId << '\n';
-                }
-                else
-                {
-                    cout << "Could not insert record. "
-                         << "The table may be full or out of IDs.\n";
-                }
-            }
-            else if (choice == 2)
-            {
-                users.printAll();
-            }
-            else if (choice == 3)
-            {
-                int id;
-                Record result;
-
-                cout << "Enter ID: ";
-
-                if (!(cin >> id))
-                {
-                    cin.clear();
-                    cin.ignore(numeric_limits<streamsize>::max(), '\n');
-                    cout << "Invalid ID.\n";
-                    continue;
-                }
-
-                if (users.findRecord(id, result))
-                {
-                    cout << "Found: " << result.id
-                         << " - " << result.name << '\n';
-                }
-                else
-                {
-                    cout << "Record not found.\n";
+                } else {
+                    cout << "Record insertion failed.\n";
                 }
             }
             else if (choice == 4) {
+                string tableName;
+
+                cout << "Enter table name: ";
+                cin >> tableName;
+
+                auto table = database.openTable(tableName);
+                table->printAll();
+            }
+            else if (choice == 5) {
+                string tableName;
                 int id;
-            
-                cout << "Enter ID to delete: ";
-            
+
+                cout << "Enter table name: ";
+                cin >> tableName;
+
+                cout << "Enter record ID: ";
+
                 if (!(cin >> id)) {
                     cin.clear();
-                    cin.ignore(numeric_limits<streamsize>::max(), '\n');
+                    cin.ignore(
+                        numeric_limits<streamsize>::max(), '\n'
+                    );
+
                     cout << "Invalid ID.\n";
                     continue;
                 }
-            
-                if (users.deleteRecord(id)) {
+
+                auto table = database.openTable(tableName);
+
+                Record result;
+
+                if (table->findRecord(id, result)) {
+                    cout << "Found: " << result.id
+                         << " - " << result.name << '\n';
+                } else {
+                    cout << "Record not found.\n";
+                }
+            }
+            else if (choice == 6) {
+                string tableName;
+                int id;
+
+                cout << "Enter table name: ";
+                cin >> tableName;
+
+                cout << "Enter ID to delete: ";
+
+                if (!(cin >> id)) {
+                    cin.clear();
+                    cin.ignore(
+                        numeric_limits<streamsize>::max(), '\n'
+                    );
+
+                    cout << "Invalid ID.\n";
+                    continue;
+                }
+
+                auto table = database.openTable(tableName);
+
+                if (table->deleteRecord(id)) {
                     cout << "Record deleted.\n";
                 } else {
                     cout << "Record not found.\n";
                 }
             }
-            else if (choice == 5) {
+            else if (choice == 7) {
                 cout << "Closing ForgeDB.\n";
                 break;
             }
-            else
-            {
+            else {
                 cout << "Invalid choice.\n";
             }
         }
     }
-    catch (const exception &error)
-    {
-        cerr << "Error: " << error.what() << '\n';
+    catch (const exception& error) {
+        cerr << "ForgeDB Error: " << error.what() << '\n';
         return 1;
     }
 

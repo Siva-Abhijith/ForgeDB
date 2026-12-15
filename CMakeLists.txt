@@ -45,3 +45,28 @@ add_test(
     NAME table_tests
     COMMAND table_tests
 )
+
+# Database and catalog integration tests.
+add_executable(database_tests
+    tests/database_tests.cpp
+    src/storage/disk_manager.cpp
+)
+
+target_include_directories(database_tests PRIVATE src)
+
+add_test(
+    NAME database_tests
+    COMMAND database_tests
+)
+# Tests for multiple independent tables.
+add_executable(multi_table_tests
+    tests/multi_table_tests.cpp
+    src/storage/disk_manager.cpp
+)
+
+target_include_directories(multi_table_tests PRIVATE src)
+
+add_test(
+    NAME multi_table_tests
+    COMMAND multi_table_tests
+)
