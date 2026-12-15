@@ -82,3 +82,14 @@ add_test(
     NAME executor_tests
     COMMAND executor_tests
 )
+# B+ tree index tests.
+add_executable(b_plus_tree_tests
+    tests/b_plus_tree_tests.cpp
+)
+
+target_include_directories(b_plus_tree_tests PRIVATE src)
+
+add_test(
+    NAME b_plus_tree_tests
+    COMMAND b_plus_tree_tests
+)
