@@ -70,3 +70,15 @@ add_test(
     NAME multi_table_tests
     COMMAND multi_table_tests
 )
+# SQL executor tests.
+add_executable(executor_tests
+    tests/executor_tests.cpp
+    src/storage/disk_manager.cpp
+)
+
+target_include_directories(executor_tests PRIVATE src)
+
+add_test(
+    NAME executor_tests
+    COMMAND executor_tests
+)
