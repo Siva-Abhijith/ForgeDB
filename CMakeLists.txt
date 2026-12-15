@@ -3,11 +3,14 @@ cmake_minimum_required(VERSION 3.20)
 
 project(ForgeDB)
 
+# Use C++17 throughout the project.
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Enable CTest.
 enable_testing()
 
+# Main ForgeDB application.
 add_executable(forgedb
     src/main.cpp
     src/storage/disk_manager.cpp
@@ -16,6 +19,7 @@ add_executable(forgedb
 
 target_include_directories(forgedb PRIVATE src)
 
+# Existing storage and buffer pool tests.
 add_executable(forgedb_tests
     tests/storage_tests.cpp
     src/storage/disk_manager.cpp
@@ -27,4 +31,17 @@ target_include_directories(forgedb_tests PRIVATE src)
 add_test(
     NAME storage_tests
     COMMAND forgedb_tests
+)
+
+# New multi-page table tests.
+add_executable(table_tests
+    tests/table_tests.cpp
+    src/storage/disk_manager.cpp
+)
+
+target_include_directories(table_tests PRIVATE src)
+
+add_test(
+    NAME table_tests
+    COMMAND table_tests
 )
