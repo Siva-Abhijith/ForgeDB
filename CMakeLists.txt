@@ -93,3 +93,14 @@ add_test(
     NAME b_plus_tree_tests
     COMMAND b_plus_tree_tests
 )
+# Persistent index page serialization tests.
+add_executable(index_page_tests
+    tests/index_page_tests.cpp
+)
+
+target_include_directories(index_page_tests PRIVATE src)
+
+add_test(
+    NAME index_page_tests
+    COMMAND index_page_tests
+)
