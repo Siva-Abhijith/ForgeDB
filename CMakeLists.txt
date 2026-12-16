@@ -93,9 +93,11 @@ add_test(
     NAME b_plus_tree_tests
     COMMAND b_plus_tree_tests
 )
-# Persistent index page serialization tests.
+
+# Tests for index page serialization and persistent page management.
 add_executable(index_page_tests
     tests/index_page_tests.cpp
+    src/storage/disk_manager.cpp
 )
 
 target_include_directories(index_page_tests PRIVATE src)

@@ -15,6 +15,15 @@ enum class IndexPageType : uint32_t {
 // Special value representing a page that does not exist.
 static constexpr uint32_t INVALID_PAGE_ID = UINT32_MAX;
 
+// Identifies ForgeDB index pages on disk.
+static constexpr uint32_t INDEX_PAGE_MAGIC = 0x46474442;
+
+// Current index page format version.
+static constexpr uint32_t INDEX_PAGE_VERSION = 1;
+
+// Maximum number of keys stored in one index page.
+static constexpr uint32_t INDEX_PAGE_MAX_KEYS = 100;
+
 // Stores metadata common to every index page.
 struct IndexPageHeader {
     uint32_t pageId = INVALID_PAGE_ID;
@@ -24,81 +33,139 @@ struct IndexPageHeader {
     IndexPageType type = IndexPageType::LEAF;
 };
 
-// A leaf stores keys and the corresponding table record IDs.
+// A leaf stores keys and corresponding table record IDs.
 struct IndexLeafEntry {
-    int key = 0;
-    int recordId = 0;
+    int32_t key = 0;
+    int32_t recordId = 0;
 };
 
-// An internal page stores separator keys and child page IDs.
+// An internal page stores separator keys.
+// Child page IDs are stored separately in IndexPage.
 struct IndexInternalEntry {
-    int key = 0;
-    uint32_t childPageId = INVALID_PAGE_ID;
+    int32_t key = 0;
 };
 
-// Fixed-size index page representation.
+// In-memory representation of an index page.
 struct IndexPage {
     IndexPageHeader header;
 
-    IndexLeafEntry leafEntries[100];
+    IndexLeafEntry leafEntries[INDEX_PAGE_MAX_KEYS];
 
-    IndexInternalEntry internalEntries[100];
+    IndexInternalEntry internalEntries[INDEX_PAGE_MAX_KEYS];
 
-    uint32_t childPageIds[101];
+    uint32_t childPageIds[INDEX_PAGE_MAX_KEYS + 1];
 
     IndexPage() = default;
 };
+
+// Writes a 32-bit unsigned integer in little-endian format.
+inline void writeUint32(
+    PageBuffer& buffer,
+    size_t& offset,
+    uint32_t value
+) {
+    if (offset + 4 > PAGE_SIZE) {
+        throw runtime_error("Index page serialization overflow");
+    }
+
+    buffer[offset++] = static_cast<char>(value & 0xFF);
+    buffer[offset++] = static_cast<char>((value >> 8) & 0xFF);
+    buffer[offset++] = static_cast<char>((value >> 16) & 0xFF);
+    buffer[offset++] = static_cast<char>((value >> 24) & 0xFF);
+}
+
+// Reads a 32-bit unsigned integer in little-endian format.
+inline bool readUint32(
+    const PageBuffer& buffer,
+    size_t& offset,
+    uint32_t& value
+) {
+    if (offset + 4 > PAGE_SIZE) {
+        return false;
+    }
+
+    uint32_t b0 = static_cast<unsigned char>(buffer[offset++]);
+    uint32_t b1 = static_cast<unsigned char>(buffer[offset++]);
+    uint32_t b2 = static_cast<unsigned char>(buffer[offset++]);
+    uint32_t b3 = static_cast<unsigned char>(buffer[offset++]);
+
+    value = b0 |
+            (b1 << 8) |
+            (b2 << 16) |
+            (b3 << 24);
+
+    return true;
+}
 
 // Serializes an index page into exactly PAGE_SIZE bytes.
 inline PageBuffer serializeIndexPage(const IndexPage& page) {
     PageBuffer buffer{};
 
-    size_t offset = 0;
-
-    // Write the common page header.
-    memcpy(
-        buffer.data() + offset,
-        &page.header,
-        sizeof(IndexPageHeader)
-    );
-
-    offset += sizeof(IndexPageHeader);
-
-    // Store the appropriate payload based on page type.
-    if (page.header.type == IndexPageType::LEAF) {
-        if (page.header.keyCount > 100) {
-            throw runtime_error("Too many leaf entries");
-        }
-
-        memcpy(
-            buffer.data() + offset,
-            page.leafEntries,
-            page.header.keyCount * sizeof(IndexLeafEntry)
-        );
+    if (page.header.pageId == INVALID_PAGE_ID) {
+        throw runtime_error("Cannot serialize index page without page ID");
     }
-    else if (page.header.type == IndexPageType::INTERNAL) {
-        if (page.header.keyCount > 100) {
-            throw runtime_error("Too many internal entries");
-        }
 
-        memcpy(
-            buffer.data() + offset,
-            page.internalEntries,
-            page.header.keyCount * sizeof(IndexInternalEntry)
-        );
-
-        offset += 100 * sizeof(IndexInternalEntry);
-
-        memcpy(
-            buffer.data() + offset,
-            page.childPageIds,
-            (page.header.keyCount + 1) * sizeof(uint32_t)
-        );
+    if (page.header.keyCount > INDEX_PAGE_MAX_KEYS) {
+        throw runtime_error("Too many index page keys");
     }
-    else {
+
+    if (page.header.type != IndexPageType::LEAF &&
+        page.header.type != IndexPageType::INTERNAL) {
         throw runtime_error("Invalid index page type");
     }
 
+    size_t offset = 0;
+
+    // Write the format identification fields.
+    writeUint32(buffer, offset, INDEX_PAGE_MAGIC);
+    writeUint32(buffer, offset, INDEX_PAGE_VERSION);
+
+    // Write common page metadata.
+    writeUint32(buffer, offset, page.header.pageId);
+    writeUint32(buffer, offset, page.header.parentPageId);
+    writeUint32(
+        buffer,
+        offset,
+        static_cast<uint32_t>(page.header.type)
+    );
+    writeUint32(buffer, offset, page.header.keyCount);
+    writeUint32(buffer, offset, page.header.nextLeafPageId);
+
+    if (page.header.type == IndexPageType::LEAF) {
+
+        // Leaf pages store key-record ID pairs.
+        for (uint32_t i = 0; i < page.header.keyCount; i++) {
+            writeUint32(
+                buffer,
+                offset,
+                static_cast<uint32_t>(page.leafEntries[i].key)
+            );
+
+            writeUint32(
+                buffer,
+                offset,
+                static_cast<uint32_t>(page.leafEntries[i].recordId)
+            );
+        }
+    }
+    else {
+
+        // Internal pages store separator keys first.
+        for (uint32_t i = 0; i < page.header.keyCount; i++) {
+            writeUint32(
+                buffer,
+                offset,
+                static_cast<uint32_t>(page.internalEntries[i].key)
+            );
+        }
+
+        // Then store one more child than the number of keys.
+        for (uint32_t i = 0; i <= page.header.keyCount; i++) {
+            writeUint32(buffer, offset, page.childPageIds[i]);
+        }
+    }
+
+    // The remaining bytes stay zero-filled.
     return buffer;
 }
 
@@ -109,43 +176,100 @@ inline bool deserializeIndexPage(
 ) {
     size_t offset = 0;
 
-    memcpy(
-        &page.header,
-        buffer.data() + offset,
-        sizeof(IndexPageHeader)
-    );
+    uint32_t magic;
+    uint32_t version;
+    uint32_t pageId;
+    uint32_t parentPageId;
+    uint32_t pageType;
+    uint32_t keyCount;
+    uint32_t nextLeafPageId;
 
-    offset += sizeof(IndexPageHeader);
-
-    if (page.header.keyCount > 100) {
+    // Read and validate the format identification fields.
+    if (!readUint32(buffer, offset, magic) ||
+        !readUint32(buffer, offset, version)) {
         return false;
     }
 
-    if (page.header.type == IndexPageType::LEAF) {
-        memcpy(
-            page.leafEntries,
-            buffer.data() + offset,
-            page.header.keyCount * sizeof(IndexLeafEntry)
-        );
+    if (magic != INDEX_PAGE_MAGIC ||
+        version != INDEX_PAGE_VERSION) {
+        return false;
     }
-    else if (page.header.type == IndexPageType::INTERNAL) {
-        memcpy(
-            page.internalEntries,
-            buffer.data() + offset,
-            page.header.keyCount * sizeof(IndexInternalEntry)
-        );
 
-        offset += 100 * sizeof(IndexInternalEntry);
+    // Read common page metadata.
+    if (!readUint32(buffer, offset, pageId) ||
+        !readUint32(buffer, offset, parentPageId) ||
+        !readUint32(buffer, offset, pageType) ||
+        !readUint32(buffer, offset, keyCount) ||
+        !readUint32(buffer, offset, nextLeafPageId)) {
+        return false;
+    }
 
-        memcpy(
-            page.childPageIds,
-            buffer.data() + offset,
-            (page.header.keyCount + 1) * sizeof(uint32_t)
-        );
+    // Reject invalid page metadata.
+    if (pageId == INVALID_PAGE_ID ||
+        keyCount > INDEX_PAGE_MAX_KEYS) {
+        return false;
+    }
+
+    if (pageType != static_cast<uint32_t>(IndexPageType::LEAF) &&
+        pageType != static_cast<uint32_t>(IndexPageType::INTERNAL)) {
+        return false;
+    }
+
+    // Build the header only after its fields pass validation.
+    IndexPage loadedPage;
+
+    loadedPage.header.pageId = pageId;
+    loadedPage.header.parentPageId = parentPageId;
+    loadedPage.header.keyCount = keyCount;
+    loadedPage.header.nextLeafPageId = nextLeafPageId;
+    loadedPage.header.type = static_cast<IndexPageType>(pageType);
+
+    if (loadedPage.header.type == IndexPageType::LEAF) {
+
+        // Read key-record ID pairs.
+        for (uint32_t i = 0; i < keyCount; i++) {
+            uint32_t key;
+            uint32_t recordId;
+
+            if (!readUint32(buffer, offset, key) ||
+                !readUint32(buffer, offset, recordId)) {
+                return false;
+            }
+
+            loadedPage.leafEntries[i].key =
+                static_cast<int32_t>(key);
+
+            loadedPage.leafEntries[i].recordId =
+                static_cast<int32_t>(recordId);
+        }
     }
     else {
-        return false;
+
+        // Read separator keys.
+        for (uint32_t i = 0; i < keyCount; i++) {
+            uint32_t key;
+
+            if (!readUint32(buffer, offset, key)) {
+                return false;
+            }
+
+            loadedPage.internalEntries[i].key =
+                static_cast<int32_t>(key);
+        }
+
+        // Read the child page IDs.
+        for (uint32_t i = 0; i <= keyCount; i++) {
+            if (!readUint32(
+                    buffer,
+                    offset,
+                    loadedPage.childPageIds[i])) {
+                return false;
+            }
+        }
     }
+
+    // Replace the destination only after successful deserialization.
+    page = loadedPage;
 
     return true;
 }
