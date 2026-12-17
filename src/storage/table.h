@@ -65,13 +65,13 @@ private:
         return true;
     }
 
-    // Checks whether a record ID already exists.
+    // Checks whether a live record with this ID exists.
     bool idExists(int id) const {
         Record record;
 
         for (const Page& currentPage : pages) {
             for (uint32_t i = 0;
-                 i < currentPage.header.recordCount; i++) {
+                 i < currentPage.getSlotCount(); i++) {
 
                 if (currentPage.readRecord(i, record) &&
                     record.id == id) {
@@ -126,7 +126,7 @@ private:
 
         for (const Page& currentPage : pages) {
             for (uint32_t i = 0;
-                 i < currentPage.header.recordCount; i++) {
+                 i < currentPage.getSlotCount(); i++) {
 
                 if (currentPage.readRecord(i, record)) {
                     if (record.id == INT_MAX) {
@@ -156,7 +156,6 @@ private:
     }
 
 public:
-
     // Opens an existing table using the shared page allocator.
     Table(
         DiskManager& database,
@@ -166,10 +165,10 @@ public:
         const string& counterFile
     )
         : db(database),
-        catalog(databaseCatalog),
-        pageAllocator(allocator),
-        tableName(name),
-        nextIdFile(counterFile) {
+          catalog(databaseCatalog),
+          pageAllocator(allocator),
+          tableName(name),
+          nextIdFile(counterFile) {
 
         loadPages();
         restoreNextId();
@@ -177,7 +176,6 @@ public:
 
     // Inserts a record into an available page.
     bool insertRecord(const string& name, int& assignedId) {
-
         if (nextId == INT_MAX) {
             return false;
         }
@@ -190,11 +188,11 @@ public:
             nextId++;
         }
 
-        // Find the first page with available space.
+        // Find the first page with an unused slot.
         size_t targetIndex = pages.size();
 
         for (size_t i = 0; i < pages.size(); i++) {
-            if (pages[i].header.recordCount < MAX_RECORDS) {
+            if (pages[i].hasFreeSlot()) {
                 targetIndex = i;
                 break;
             }
@@ -206,9 +204,6 @@ public:
         uint32_t targetPageId;
 
         if (creatingNewPage) {
-            // Allocate a page after the current database file.
-            updatedPage = Page();
-            
             // Reserve a unique page through the shared allocator.
             targetPageId = pageAllocator.allocatePage();
         }
@@ -255,14 +250,14 @@ public:
         return true;
     }
 
-    // Prints all records in ascending ID order.
+    // Prints all live records in ascending ID order.
     void printAll() const {
         vector<Record> records;
         Record record;
 
         for (const Page& currentPage : pages) {
             for (uint32_t i = 0;
-                 i < currentPage.header.recordCount; i++) {
+                 i < currentPage.getSlotCount(); i++) {
 
                 if (currentPage.readRecord(i, record)) {
                     records.push_back(record);
@@ -285,11 +280,11 @@ public:
         cout << "Total records: " << records.size() << '\n';
     }
 
-    // Searches for a record by ID.
+    // Searches for a live record by ID.
     bool findRecord(int id, Record& result) const {
         for (const Page& currentPage : pages) {
             for (uint32_t i = 0;
-                 i < currentPage.header.recordCount; i++) {
+                 i < currentPage.getSlotCount(); i++) {
 
                 if (currentPage.readRecord(i, result) &&
                     result.id == id) {
@@ -301,42 +296,69 @@ public:
         return false;
     }
 
-    // Deletes a record and persists the updated page.
+    // Finds the stable page ID and slot for a record.
+    // These values can later be stored in the B+ tree.
+    bool findRecordLocation(
+        int id,
+        uint32_t& pageId,
+        uint32_t& slot
+    ) const {
+        Record record;
+
+        for (size_t pageIndex = 0;
+             pageIndex < pages.size();
+             pageIndex++) {
+
+            for (uint32_t i = 0;
+                 i < pages[pageIndex].getSlotCount(); i++) {
+
+                if (pages[pageIndex].readRecord(i, record) &&
+                    record.id == id) {
+
+                    pageId = pageIds[pageIndex];
+                    slot = i;
+
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    // Deletes a record by marking its slot empty.
+    // Other records never move, preserving their locations.
     bool deleteRecord(int id) {
         for (size_t pageIndex = 0;
              pageIndex < pages.size();
              pageIndex++) {
 
-            Page updatedPage;
+            Page updatedPage = pages[pageIndex];
             Record record;
-            bool found = false;
 
             for (uint32_t i = 0;
-                 i < pages[pageIndex].header.recordCount; i++) {
+                 i < updatedPage.getSlotCount(); i++) {
 
-                if (!pages[pageIndex].readRecord(i, record)) {
+                if (!updatedPage.readRecord(i, record)) {
                     continue;
                 }
 
                 if (record.id == id) {
-                    found = true;
-                    continue;
+                    // Mark the slot empty without shifting records.
+                    if (!updatedPage.deleteRecord(i)) {
+                        return false;
+                    }
+
+                    // Persist the changed page.
+                    PageBuffer buffer = serializePage(updatedPage);
+
+                    db.writePage(pageIds[pageIndex], buffer.data());
+
+                    pages[pageIndex] = updatedPage;
+
+                    return true;
                 }
-
-                updatedPage.insertRecord(record.id, record.name);
             }
-
-            if (!found) {
-                continue;
-            }
-
-            PageBuffer buffer = serializePage(updatedPage);
-
-            db.writePage(pageIds[pageIndex], buffer.data());
-
-            pages[pageIndex] = updatedPage;
-
-            return true;
         }
 
         return false;
@@ -347,12 +369,12 @@ public:
         return pages.size();
     }
 
-    // Returns the number of records in this table.
+    // Returns the number of live records in this table.
     size_t getRecordCount() const {
         size_t total = 0;
 
         for (const Page& currentPage : pages) {
-            total += currentPage.header.recordCount;
+            total += currentPage.getLiveRecordCount();
         }
 
         return total;

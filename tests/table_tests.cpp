@@ -31,8 +31,10 @@ int main() {
             check(database.createTable("users"),
                   "Could not create users table");
 
+            // Open the table before using it.
             auto users = database.openTable("users");
 
+            // Insert enough records to create multiple pages.
             for (uint32_t i = 0; i < MAX_RECORDS + 10; i++) {
                 int assignedId;
                 string name = "User_" + to_string(i);
@@ -61,6 +63,58 @@ int main() {
             check(users->findRecord(lastId, result),
                   "Could not find last record");
 
+            // Test that deleting a record does not move another record.
+            uint32_t originalPageId = 0;
+            uint32_t originalSlot = 0;
+
+            // Save the location of the second record.
+            check(
+                users->findRecordLocation(
+                    firstId + 1,
+                    originalPageId,
+                    originalSlot
+                ),
+                "Could not find record location"
+            );
+
+            // Delete the first record.
+            check(
+                users->deleteRecord(firstId),
+                "Could not delete first record"
+            );
+
+            // Check the second record's location after deletion.
+            uint32_t currentPageId = 0;
+            uint32_t currentSlot = 0;
+
+            check(
+                users->findRecordLocation(
+                    firstId + 1,
+                    currentPageId,
+                    currentSlot
+                ),
+                "Could not find record after deletion"
+            );
+
+            // Its page and slot must remain unchanged.
+            check(
+                originalPageId == currentPageId &&
+                originalSlot == currentSlot,
+                "Record location changed after deletion"
+            );
+
+            // The deleted record must no longer be found.
+            check(
+                !users->findRecord(firstId, result),
+                "Deleted first record still exists"
+            );
+
+            check(
+                users->getRecordCount() == MAX_RECORDS + 9,
+                "Incorrect count after stable-slot deletion"
+            );
+
+            cout << "[PASS] Stable record locations after deletion\n";
             cout << "[PASS] Multi-page insertion and search\n";
         }
 
@@ -70,30 +124,43 @@ int main() {
 
             auto users = database.openTable("users");
 
-            check(users->getRecordCount() == MAX_RECORDS + 10,
+            check(users->getRecordCount() == MAX_RECORDS + 9,
                   "Records did not persist after restart");
 
             Record result;
 
-            check(users->findRecord(firstId, result),
-                  "First record did not persist");
+            // The deleted first record must remain absent.
+            check(
+                !users->findRecord(firstId, result),
+                "Deleted first record returned after restart"
+            );
 
-            check(users->findRecord(lastId, result),
-                  "Last record did not persist");
+            // The second record must still exist.
+            check(
+                users->findRecord(firstId + 1, result),
+                "Second record did not persist"
+            );
 
+            // The last record must still exist.
+            check(
+                users->findRecord(lastId, result),
+                "Last record did not persist"
+            );
+
+            // Delete the last record.
             check(users->deleteRecord(lastId),
                   "Could not delete last record");
 
             check(!users->findRecord(lastId, result),
-                  "Deleted record still exists");
+                  "Deleted last record still exists");
 
-            check(users->getRecordCount() == MAX_RECORDS + 9,
-                  "Incorrect record count after deletion");
+            check(users->getRecordCount() == MAX_RECORDS + 8,
+                  "Incorrect record count after second deletion");
 
             cout << "[PASS] Persistence and deletion\n";
         }
 
-        // Third session: verify that deletion survives another restart.
+        // Third session: verify deletions survive another restart.
         {
             Database database(databaseFile, catalogFile);
 
@@ -101,13 +168,17 @@ int main() {
 
             Record result;
 
-            check(!users->findRecord(lastId, result),
-                  "Deleted record returned after restart");
+            check(!users->findRecord(firstId, result),
+                  "Deleted first record returned after restart");
 
-            check(users->getRecordCount() == MAX_RECORDS + 9,
+            check(!users->findRecord(lastId, result),
+                  "Deleted last record returned after restart");
+
+            check(users->getRecordCount() == MAX_RECORDS + 8,
                   "Incorrect count after restart");
 
             cout << "[PASS] Deletion persistence\n";
+            cout << "[PASS] Stable record locations across restarts\n";
         }
 
         // Remove isolated test files.
