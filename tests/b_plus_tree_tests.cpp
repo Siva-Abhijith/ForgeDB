@@ -14,17 +14,26 @@ void check(bool condition, const string& message) {
 int main() {
     const string testFile = "persistent_b_plus_tree_test.db";
 
+    const int TOTAL_KEYS = 10000;
+
+    const int64_t MIN_KEY = numeric_limits<int64_t>::min();
+    const int64_t MAX_KEY = numeric_limits<int64_t>::max();
+
+    const int64_t LARGE_NEGATIVE_KEY = -8123456789LL;
+    const int64_t LARGE_POSITIVE_KEY = 8123456789LL;
+
+    uint32_t metadataPageId = INVALID_PAGE_ID;
+
     try {
         remove(testFile.c_str());
 
-        const int TOTAL_KEYS = 10000;
-        uint32_t metadataPageId = INVALID_PAGE_ID;
-
-        // Test 1: Insert 10,000 keys in random order.
+        // Test 1: Insert keys using a very small buffer pool.
         {
             DiskManager disk(testFile);
             PageAllocator allocator(disk);
-            BufferPoolManager pool(16, disk);
+
+            // Three frames force frequent page eviction.
+            BufferPoolManager pool(3, disk);
 
             BPlusTree<int64_t, int32_t> tree(
                 allocator,
@@ -34,12 +43,39 @@ int main() {
 
             metadataPageId = tree.getMetadataPageId();
 
+            // Insert extreme and large 64-bit keys.
+            check(
+                tree.insert(MIN_KEY, 7001),
+                "Could not insert minimum 64-bit key"
+            );
+
+            check(
+                tree.insert(LARGE_NEGATIVE_KEY, 7002),
+                "Could not insert large negative key"
+            );
+
+            check(
+                tree.insert(LARGE_POSITIVE_KEY, 7003),
+                "Could not insert large positive key"
+            );
+
+            check(
+                tree.insert(MAX_KEY, 7004),
+                "Could not insert maximum 64-bit key"
+            );
+
+            cout << "[PASS] Extreme 64-bit key insertions\n";
+
+            // Generate ordinary keys from 1 to 10,000.
             vector<int64_t> keys(TOTAL_KEYS);
+
             iota(keys.begin(), keys.end(), 1);
 
+            // Shuffle keys using a fixed seed.
             mt19937 generator(42);
             shuffle(keys.begin(), keys.end(), generator);
 
+            // Insert ordinary keys in random order.
             for (int64_t key : keys) {
                 check(
                     tree.insert(key, static_cast<int32_t>(key * 10)),
@@ -47,11 +83,9 @@ int main() {
                 );
             }
 
-            tree.flush();
+            cout << "[PASS] 10,000 random insertions with three frames\n";
 
-            cout << "[PASS] 10,000 persistent random insertions\n";
-
-            // Test 2: Search for all inserted keys.
+            // Test 2: Search for every ordinary key.
             for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
                 int32_t result = -1;
 
@@ -62,80 +96,122 @@ int main() {
 
                 check(
                     result == key * 10,
-                    "Incorrect record ID returned"
+                    "Incorrect value returned"
                 );
             }
 
-            cout << "[PASS] Searching all 10,000 keys\n";
+            cout << "[PASS] Searching all 10,000 ordinary keys\n";
 
-            // Test 3: Reject missing keys.
+            // Test 3: Search for extreme keys.
             int32_t result = -1;
 
-            check(!tree.search(0, result), "Found missing key 0");
-            check(!tree.search(10001, result), "Found missing key 10001");
+            check(
+                tree.search(MIN_KEY, result) && result == 7001,
+                "Minimum 64-bit key lookup failed"
+            );
+
+            check(
+                tree.search(LARGE_NEGATIVE_KEY, result) &&
+                result == 7002,
+                "Large negative key lookup failed"
+            );
+
+            check(
+                tree.search(LARGE_POSITIVE_KEY, result) &&
+                result == 7003,
+                "Large positive key lookup failed"
+            );
+
+            check(
+                tree.search(MAX_KEY, result) && result == 7004,
+                "Maximum 64-bit key lookup failed"
+            );
+
+            cout << "[PASS] Extreme 64-bit key searches\n";
+
+            // Test 4: Reject missing keys.
+            check(
+                !tree.search(0, result),
+                "Found missing key 0"
+            );
+
+            check(
+                !tree.search(10001, result),
+                "Found missing key 10001"
+            );
 
             cout << "[PASS] Missing-key searches\n";
 
-            // Test 4: Reject duplicate keys.
+            // Test 5: Reject duplicate keys.
             check(
                 !tree.insert(5000, 12345),
                 "Duplicate key was accepted"
             );
 
             check(
-                !tree.insert(1, 12345),
-                "Duplicate first key was accepted"
+                !tree.insert(MIN_KEY, 12345),
+                "Duplicate minimum key was accepted"
             );
 
             check(
-                !tree.insert(10000, 12345),
-                "Duplicate last key was accepted"
+                !tree.insert(MAX_KEY, 12345),
+                "Duplicate maximum key was accepted"
             );
 
             cout << "[PASS] Duplicate key rejection\n";
 
-            // Test 5: Verify sorted traversal through linked leaves.
+            // Test 6: Verify sorted traversal through linked leaves.
             ostringstream capturedOutput;
             streambuf* originalOutput = cout.rdbuf();
 
             cout.rdbuf(capturedOutput.rdbuf());
+
             tree.printAll();
+
             cout.rdbuf(originalOutput);
 
             istringstream output(capturedOutput.str());
 
-            int64_t previousKey = 0;
+            int64_t previousKey = MIN_KEY;
             int64_t currentKey;
             int printedCount = 0;
 
+            bool firstKey = true;
+
             while (output >> currentKey) {
-                check(
-                    currentKey > previousKey,
-                    "Leaf traversal is not sorted"
-                );
+                if (!firstKey) {
+                    check(
+                        currentKey > previousKey,
+                        "Leaf traversal is not sorted"
+                    );
+                }
 
                 previousKey = currentKey;
+                firstKey = false;
                 printedCount++;
             }
 
             check(
-                printedCount == TOTAL_KEYS,
+                printedCount == TOTAL_KEYS + 4,
                 "Incorrect number of keys in leaf traversal"
             );
 
             check(
-                previousKey == TOTAL_KEYS,
+                previousKey == MAX_KEY,
                 "Incorrect final key in leaf traversal"
             );
 
-            cout << "[PASS] Sorted linked-leaf traversal\n";
+            cout << "[PASS] Sorted traversal including extreme keys\n";
+
+            // Persist all remaining dirty pages.
+            tree.flush();
         }
 
-        // Test 6: Reopen the database and recover the tree.
+        // Test 7: Reopen the database and recover all keys.
         {
             DiskManager disk(testFile);
             PageAllocator allocator(disk);
-            BufferPoolManager pool(16, disk);
+            BufferPoolManager pool(3, disk);
 
             BPlusTree<int64_t, int32_t> tree(
                 allocator,
@@ -144,7 +220,7 @@ int main() {
                 metadataPageId
             );
 
-            // Verify keys after reopening.
+            // Recover all ordinary keys.
             for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
                 int32_t result = -1;
 
@@ -155,13 +231,38 @@ int main() {
 
                 check(
                     result == key * 10,
-                    "Recovered record ID is incorrect"
+                    "Recovered value is incorrect"
                 );
             }
 
-            cout << "[PASS] Recovery of 10,000 keys after reopening\n";
+            // Recover the extreme keys.
+            int32_t result = -1;
 
-            // Verify that duplicates remain rejected after reopening.
+            check(
+                tree.search(MIN_KEY, result) && result == 7001,
+                "Could not recover minimum key"
+            );
+
+            check(
+                tree.search(LARGE_NEGATIVE_KEY, result) &&
+                result == 7002,
+                "Could not recover large negative key"
+            );
+
+            check(
+                tree.search(LARGE_POSITIVE_KEY, result) &&
+                result == 7003,
+                "Could not recover large positive key"
+            );
+
+            check(
+                tree.search(MAX_KEY, result) && result == 7004,
+                "Could not recover maximum key"
+            );
+
+            cout << "[PASS] Recovery of all keys after reopening\n";
+
+            // Duplicates must remain rejected after reopening.
             check(
                 !tree.insert(5000, 99999),
                 "Duplicate key accepted after reopening"
@@ -173,8 +274,6 @@ int main() {
                 "Insertion after reopening failed"
             );
 
-            int32_t result = -1;
-
             check(
                 tree.search(10001, result) && result == 100010,
                 "Could not find key inserted after reopening"
@@ -185,11 +284,11 @@ int main() {
             cout << "[PASS] Insertions after reopening\n";
         }
 
-        // Test 7: Reopen again and verify the latest insertion.
+        // Test 8: Reopen again and verify the latest insertion.
         {
             DiskManager disk(testFile);
             PageAllocator allocator(disk);
-            BufferPoolManager pool(16, disk);
+            BufferPoolManager pool(3, disk);
 
             BPlusTree<int64_t, int32_t> tree(
                 allocator,
@@ -208,6 +307,11 @@ int main() {
             check(
                 result == 100010,
                 "Latest recovered value is incorrect"
+            );
+
+            check(
+                tree.search(MIN_KEY, result) && result == 7001,
+                "Extreme key was lost after second restart"
             );
 
             cout << "[PASS] Latest insertion survives another restart\n";
