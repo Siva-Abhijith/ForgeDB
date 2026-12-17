@@ -1,6 +1,7 @@
 
 #include <bits/stdc++.h>
 #include "index/index_page_manager.h"
+#include "storage/page_allocator.h"
 
 using namespace std;
 
@@ -12,7 +13,7 @@ void check(bool condition, const string& message) {
 }
 
 // Creates a leaf page containing test data.
-IndexPage makeLeafPage(uint32_t pageId, int32_t firstKey) {
+IndexPage makeLeafPage(uint32_t pageId, int64_t firstKey) {
     IndexPage page;
 
     page.header.pageId = pageId;
@@ -21,14 +22,14 @@ IndexPage makeLeafPage(uint32_t pageId, int32_t firstKey) {
     page.header.nextLeafPageId = INVALID_PAGE_ID;
     page.header.type = IndexPageType::LEAF;
 
-    page.leafEntries[0] = {firstKey, firstKey + 1000};
-    page.leafEntries[1] = {firstKey + 10, firstKey + 1010};
+    page.leafEntries[0] = {firstKey, 1000};
+    page.leafEntries[1] = {firstKey + 10, 1010};
 
     return page;
 }
 
 // Creates an internal page containing test data.
-IndexPage makeInternalPage(uint32_t pageId, int32_t firstKey) {
+IndexPage makeInternalPage(uint32_t pageId, int64_t firstKey) {
     IndexPage page;
 
     page.header.pageId = pageId;
@@ -57,7 +58,6 @@ int main() {
         IndexPage leaf = makeLeafPage(10, 100);
 
         PageBuffer leafBuffer = serializeIndexPage(leaf);
-
         IndexPage loadedLeaf;
 
         check(
@@ -67,14 +67,11 @@ int main() {
 
         check(loadedLeaf.header.pageId == 10,
               "Incorrect leaf page ID");
-
         check(loadedLeaf.header.keyCount == 2,
               "Incorrect leaf key count");
-
         check(loadedLeaf.leafEntries[0].key == 100,
               "Incorrect leaf key");
-
-        check(loadedLeaf.leafEntries[0].recordId == 1100,
+        check(loadedLeaf.leafEntries[0].recordId == 1000,
               "Incorrect leaf record ID");
 
         cout << "[PASS] Leaf page serialization\n";
@@ -83,7 +80,6 @@ int main() {
         IndexPage internal = makeInternalPage(20, 200);
 
         PageBuffer internalBuffer = serializeIndexPage(internal);
-
         IndexPage loadedInternal;
 
         check(
@@ -93,16 +89,40 @@ int main() {
 
         check(loadedInternal.header.pageId == 20,
               "Incorrect internal page ID");
-
         check(loadedInternal.internalEntries[1].key == 210,
               "Incorrect internal separator");
-
         check(loadedInternal.childPageIds[2] == 102,
               "Incorrect internal child page ID");
 
         cout << "[PASS] Internal page serialization\n";
 
-        // Test 3: Reject an invalid magic number.
+        // Test 3: Preserve a key larger than the signed 32-bit range.
+        IndexPage largeKeyPage = makeLeafPage(
+            30,
+            8123456789LL
+        );
+
+        PageBuffer largeKeyBuffer =
+            serializeIndexPage(largeKeyPage);
+
+        IndexPage recoveredLargeKeyPage;
+
+        check(
+            deserializeIndexPage(
+                largeKeyBuffer,
+                recoveredLargeKeyPage
+            ),
+            "Could not deserialize large 64-bit key"
+        );
+
+        check(
+            recoveredLargeKeyPage.leafEntries[0].key == 8123456789LL,
+            "64-bit index key was corrupted"
+        );
+
+        cout << "[PASS] 64-bit index key serialization\n";
+
+        // Test 4: Reject an invalid magic number.
         PageBuffer invalidMagic = leafBuffer;
         invalidMagic[0] = 0;
 
@@ -115,7 +135,7 @@ int main() {
 
         cout << "[PASS] Invalid magic number rejection\n";
 
-        // Test 4: Reject an unsupported format version.
+        // Test 5: Reject an unsupported format version.
         PageBuffer invalidVersion = leafBuffer;
 
         // Version is stored in bytes 4 through 7.
@@ -131,7 +151,7 @@ int main() {
 
         cout << "[PASS] Unsupported version rejection\n";
 
-        // Test 5: Reject an excessive key count.
+        // Test 6: Reject an excessive key count.
         PageBuffer invalidCount = leafBuffer;
 
         // Key count begins at byte offset 20.
@@ -147,13 +167,14 @@ int main() {
 
         cout << "[PASS] Invalid key count rejection\n";
 
-        // Test 6: Allocate five index pages and persist them.
+        // Test 7: Allocate five index pages using one shared allocator.
         vector<PageBuffer> originalBuffers;
         vector<uint32_t> allocatedPageIds;
 
         {
             DiskManager disk(testFile);
-            IndexPageManager manager(disk);
+            PageAllocator allocator(disk);
+            IndexPageManager manager(allocator, disk);
 
             for (uint32_t i = 0; i < 5; i++) {
                 IndexPage page;
@@ -161,13 +182,13 @@ int main() {
                 if (i % 2 == 0) {
                     page = makeLeafPage(
                         INVALID_PAGE_ID,
-                        static_cast<int32_t>(100 + i * 100)
+                        static_cast<int64_t>(100) + i * 100
                     );
                 }
                 else {
                     page = makeInternalPage(
                         INVALID_PAGE_ID,
-                        static_cast<int32_t>(200 + i * 100)
+                        static_cast<int64_t>(200) + i * 100
                     );
                 }
 
@@ -186,10 +207,11 @@ int main() {
 
         cout << "[PASS] Five index pages allocated and written\n";
 
-        // Test 7: Reopen the database and recover all five pages.
+        // Test 8: Reopen the database and recover all five pages.
         {
             DiskManager disk(testFile);
-            IndexPageManager manager(disk);
+            PageAllocator allocator(disk);
+            IndexPageManager manager(allocator, disk);
 
             check(disk.getPageCount() == 5,
                   "Page count changed after reopening");
@@ -198,10 +220,7 @@ int main() {
                 IndexPage recoveredPage;
 
                 check(
-                    manager.readPage(
-                        allocatedPageIds[i],
-                        recoveredPage
-                    ),
+                    manager.readPage(allocatedPageIds[i], recoveredPage),
                     "Could not recover index page"
                 );
 
@@ -218,10 +237,11 @@ int main() {
         cout << "[PASS] Five pages survived database reopening\n";
         cout << "[PASS] Recovered pages are byte-identical\n";
 
-        // Test 8: Overwrite an existing index page.
+        // Test 9: Overwrite an existing index page.
         {
             DiskManager disk(testFile);
-            IndexPageManager manager(disk);
+            PageAllocator allocator(disk);
+            IndexPageManager manager(allocator, disk);
 
             IndexPage updatedPage;
 
@@ -230,7 +250,7 @@ int main() {
                 "Could not read page before updating"
             );
 
-            updatedPage.leafEntries[0].key = 999;
+            updatedPage.leafEntries[0].key = 9999999999LL;
             updatedPage.leafEntries[0].recordId = 1999;
 
             manager.writePage(updatedPage);
@@ -243,8 +263,8 @@ int main() {
             );
 
             check(
-                recoveredPage.leafEntries[0].key == 999,
-                "Updated key was not persisted"
+                recoveredPage.leafEntries[0].key == 9999999999LL,
+                "Updated 64-bit key was not persisted"
             );
 
             check(
@@ -255,10 +275,11 @@ int main() {
 
         cout << "[PASS] Existing index page overwrite\n";
 
-        // Test 9: Reject a read for a page that does not exist.
+        // Test 10: Reject a read for a page that does not exist.
         {
             DiskManager disk(testFile);
-            IndexPageManager manager(disk);
+            PageAllocator allocator(disk);
+            IndexPageManager manager(allocator, disk);
 
             IndexPage missingPage;
 
@@ -278,9 +299,7 @@ int main() {
     }
     catch (const exception& error) {
         cerr << "\n[FAIL] " << error.what() << '\n';
-
         remove(testFile.c_str());
-
         return 1;
     }
 }

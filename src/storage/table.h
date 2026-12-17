@@ -5,6 +5,7 @@
 #include "page.h"
 #include "disk_manager.h"
 #include "catalog.h"
+#include "page_allocator.h"
 
 using namespace std;
 
@@ -12,6 +13,7 @@ class Table {
 private:
     DiskManager& db;
     Catalog& catalog;
+    PageAllocator& pageAllocator;
 
     string tableName;
     string nextIdFile;
@@ -155,14 +157,17 @@ private:
 
 public:
 
-    // Opens an existing table using its catalog entry.
+    // Opens an existing table using the shared page allocator.
     Table(
         DiskManager& database,
         Catalog& databaseCatalog,
+        PageAllocator& allocator,
         const string& name,
         const string& counterFile
-    ) : db(database),
+    )
+        : db(database),
         catalog(databaseCatalog),
+        pageAllocator(allocator),
         tableName(name),
         nextIdFile(counterFile) {
 
@@ -204,8 +209,8 @@ public:
             // Allocate a page after the current database file.
             updatedPage = Page();
             
-            // Ask the catalog for a page ID not owned by another table.
-            targetPageId = catalog.allocatePageId(db.getPageCount());       
+            // Reserve a unique page through the shared allocator.
+            targetPageId = pageAllocator.allocatePage();
         }
         else {
             updatedPage = pages[targetIndex];

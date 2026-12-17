@@ -58,6 +58,7 @@ add_test(
     NAME database_tests
     COMMAND database_tests
 )
+
 # Tests for multiple independent tables.
 add_executable(multi_table_tests
     tests/multi_table_tests.cpp
@@ -70,6 +71,7 @@ add_test(
     NAME multi_table_tests
     COMMAND multi_table_tests
 )
+
 # SQL executor tests.
 add_executable(executor_tests
     tests/executor_tests.cpp
@@ -82,9 +84,12 @@ add_test(
     NAME executor_tests
     COMMAND executor_tests
 )
-# B+ tree index tests.
+
+# Persistent B+ tree index tests.
 add_executable(b_plus_tree_tests
     tests/b_plus_tree_tests.cpp
+    src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
 )
 
 target_include_directories(b_plus_tree_tests PRIVATE src)
@@ -105,4 +110,18 @@ target_include_directories(index_page_tests PRIVATE src)
 add_test(
     NAME index_page_tests
     COMMAND index_page_tests
+)
+
+# Tests for persistent index metadata.
+add_executable(index_metadata_tests
+    tests/index_metadata_tests.cpp
+    src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
+)
+
+target_include_directories(index_metadata_tests PRIVATE src)
+
+add_test(
+    NAME index_metadata_tests
+    COMMAND index_metadata_tests
 )

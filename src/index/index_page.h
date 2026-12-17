@@ -18,8 +18,8 @@ static constexpr uint32_t INVALID_PAGE_ID = UINT32_MAX;
 // Identifies ForgeDB index pages on disk.
 static constexpr uint32_t INDEX_PAGE_MAGIC = 0x46474442;
 
-// Current index page format version.
-static constexpr uint32_t INDEX_PAGE_VERSION = 1;
+// Version 2 uses signed 64-bit index keys.
+static constexpr uint32_t INDEX_PAGE_VERSION = 2;
 
 // Maximum number of keys stored in one index page.
 static constexpr uint32_t INDEX_PAGE_MAX_KEYS = 100;
@@ -33,16 +33,15 @@ struct IndexPageHeader {
     IndexPageType type = IndexPageType::LEAF;
 };
 
-// A leaf stores keys and corresponding table record IDs.
+// A leaf stores 64-bit keys and corresponding table record IDs.
 struct IndexLeafEntry {
-    int32_t key = 0;
+    int64_t key = 0;
     int32_t recordId = 0;
 };
 
-// An internal page stores separator keys.
-// Child page IDs are stored separately in IndexPage.
+// An internal page stores 64-bit separator keys.
 struct IndexInternalEntry {
-    int32_t key = 0;
+    int64_t key = 0;
 };
 
 // In-memory representation of an index page.
@@ -68,10 +67,11 @@ inline void writeUint32(
         throw runtime_error("Index page serialization overflow");
     }
 
-    buffer[offset++] = static_cast<char>(value & 0xFF);
-    buffer[offset++] = static_cast<char>((value >> 8) & 0xFF);
-    buffer[offset++] = static_cast<char>((value >> 16) & 0xFF);
-    buffer[offset++] = static_cast<char>((value >> 24) & 0xFF);
+    for (int i = 0; i < 4; i++) {
+        buffer[offset++] = static_cast<char>(
+            (value >> (i * 8)) & 0xFF
+        );
+    }
 }
 
 // Reads a 32-bit unsigned integer in little-endian format.
@@ -84,15 +84,79 @@ inline bool readUint32(
         return false;
     }
 
-    uint32_t b0 = static_cast<unsigned char>(buffer[offset++]);
-    uint32_t b1 = static_cast<unsigned char>(buffer[offset++]);
-    uint32_t b2 = static_cast<unsigned char>(buffer[offset++]);
-    uint32_t b3 = static_cast<unsigned char>(buffer[offset++]);
+    value = 0;
 
-    value = b0 |
-            (b1 << 8) |
-            (b2 << 16) |
-            (b3 << 24);
+    for (int i = 0; i < 4; i++) {
+        uint32_t byte =
+            static_cast<unsigned char>(buffer[offset++]);
+
+        value |= byte << (i * 8);
+    }
+
+    return true;
+}
+
+// Writes a 64-bit unsigned integer in little-endian format.
+inline void writeUint64(
+    PageBuffer& buffer,
+    size_t& offset,
+    uint64_t value
+) {
+    if (offset + 8 > PAGE_SIZE) {
+        throw runtime_error("Index page serialization overflow");
+    }
+
+    for (int i = 0; i < 8; i++) {
+        buffer[offset++] = static_cast<char>(
+            (value >> (i * 8)) & 0xFF
+        );
+    }
+}
+
+// Reads a 64-bit unsigned integer in little-endian format.
+inline bool readUint64(
+    const PageBuffer& buffer,
+    size_t& offset,
+    uint64_t& value
+) {
+    if (offset + 8 > PAGE_SIZE) {
+        return false;
+    }
+
+    value = 0;
+
+    for (int i = 0; i < 8; i++) {
+        uint64_t byte =
+            static_cast<unsigned char>(buffer[offset++]);
+
+        value |= byte << (i * 8);
+    }
+
+    return true;
+}
+
+// Writes a signed 64-bit integer without changing its bit pattern.
+inline void writeInt64(
+    PageBuffer& buffer,
+    size_t& offset,
+    int64_t value
+) {
+    writeUint64(buffer, offset, static_cast<uint64_t>(value));
+}
+
+// Reads a signed 64-bit integer without losing its bit pattern.
+inline bool readInt64(
+    const PageBuffer& buffer,
+    size_t& offset,
+    int64_t& value
+) {
+    uint64_t rawValue;
+
+    if (!readUint64(buffer, offset, rawValue)) {
+        return false;
+    }
+
+    memcpy(&value, &rawValue, sizeof(value));
 
     return true;
 }
@@ -133,12 +197,12 @@ inline PageBuffer serializeIndexPage(const IndexPage& page) {
 
     if (page.header.type == IndexPageType::LEAF) {
 
-        // Leaf pages store key-record ID pairs.
+        // Leaf pages store 64-bit key and 32-bit record ID pairs.
         for (uint32_t i = 0; i < page.header.keyCount; i++) {
-            writeUint32(
+            writeInt64(
                 buffer,
                 offset,
-                static_cast<uint32_t>(page.leafEntries[i].key)
+                page.leafEntries[i].key
             );
 
             writeUint32(
@@ -150,12 +214,12 @@ inline PageBuffer serializeIndexPage(const IndexPage& page) {
     }
     else {
 
-        // Internal pages store separator keys first.
+        // Internal pages store 64-bit separator keys first.
         for (uint32_t i = 0; i < page.header.keyCount; i++) {
-            writeUint32(
+            writeInt64(
                 buffer,
                 offset,
-                static_cast<uint32_t>(page.internalEntries[i].key)
+                page.internalEntries[i].key
             );
         }
 
@@ -226,35 +290,32 @@ inline bool deserializeIndexPage(
 
     if (loadedPage.header.type == IndexPageType::LEAF) {
 
-        // Read key-record ID pairs.
+        // Read 64-bit key and 32-bit record ID pairs.
         for (uint32_t i = 0; i < keyCount; i++) {
-            uint32_t key;
+            int64_t key;
             uint32_t recordId;
 
-            if (!readUint32(buffer, offset, key) ||
+            if (!readInt64(buffer, offset, key) ||
                 !readUint32(buffer, offset, recordId)) {
                 return false;
             }
 
-            loadedPage.leafEntries[i].key =
-                static_cast<int32_t>(key);
-
+            loadedPage.leafEntries[i].key = key;
             loadedPage.leafEntries[i].recordId =
                 static_cast<int32_t>(recordId);
         }
     }
     else {
 
-        // Read separator keys.
+        // Read 64-bit separator keys.
         for (uint32_t i = 0; i < keyCount; i++) {
-            uint32_t key;
+            int64_t key;
 
-            if (!readUint32(buffer, offset, key)) {
+            if (!readInt64(buffer, offset, key)) {
                 return false;
             }
 
-            loadedPage.internalEntries[i].key =
-                static_cast<int32_t>(key);
+            loadedPage.internalEntries[i].key = key;
         }
 
         // Read the child page IDs.

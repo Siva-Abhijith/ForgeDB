@@ -5,15 +5,21 @@
 #include "disk_manager.h"
 #include "catalog.h"
 #include "table.h"
+#include "page_allocator.h"
 
 using namespace std;
 
 class Database {
 private:
+    // The disk manager must outlive the allocator.
     DiskManager db;
+
+    // All database components share this allocator.
+    PageAllocator pageAllocator;
+
     Catalog catalog;
 
-    // Creates an empty page on disk.
+    // Creates an initialized empty table page.
     void initializePage(uint32_t pageId) {
         Page emptyPage;
 
@@ -23,22 +29,27 @@ private:
     }
 
 public:
-    // Opens a database and its catalog.
+    // Opens the database and its catalog.
     explicit Database(
         const string& databaseFile = "database.fdb",
         const string& catalogFile = "catalog.fdb"
-    ) : db(databaseFile), catalog(catalogFile) {}
+    )
+        : db(databaseFile),
+          pageAllocator(db),
+          catalog(catalogFile) {
+    }
 
     // Creates a new table with its own initial page.
     bool createTable(const string& tableName) {
+
         if (catalog.tableExists(tableName)) {
             return false;
         }
 
-        // Allocate a page that no existing table owns.
-        uint32_t pageId = catalog.allocatePageId(db.getPageCount());
+        // Obtain a unique page ID from the shared allocator.
+        uint32_t pageId = pageAllocator.allocatePage();
 
-        // Write the empty page before registering it.
+        // Initialize the reserved page.
         initializePage(pageId);
 
         // Register the new table in the catalog.
@@ -51,16 +62,20 @@ public:
 
     // Opens an existing table.
     unique_ptr<Table> openTable(const string& tableName) {
+
         if (!catalog.tableExists(tableName)) {
-            throw runtime_error("Table does not exist: " + tableName);
+            throw runtime_error(
+                "Table does not exist: " + tableName
+            );
         }
 
-        // Each table receives its own ID counter file.
+        // Each table retains its own record ID counter file.
         string counterFile = tableName + "_ids.txt";
 
         return make_unique<Table>(
             db,
             catalog,
+            pageAllocator,
             tableName,
             counterFile
         );

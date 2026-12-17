@@ -12,102 +12,218 @@ void check(bool condition, const string& message) {
 }
 
 int main() {
+    const string testFile = "persistent_b_plus_tree_test.db";
+
     try {
+        remove(testFile.c_str());
+
         const int TOTAL_KEYS = 10000;
+        uint32_t metadataPageId = INVALID_PAGE_ID;
 
-        BPlusTree<int, string, 4> tree;
+        // Test 1: Insert 10,000 keys in random order.
+        {
+            DiskManager disk(testFile);
+            PageAllocator allocator(disk);
+            BufferPoolManager pool(16, disk);
 
-        // Generate keys from 1 to 10,000.
-        vector<int> keys(TOTAL_KEYS);
-
-        iota(keys.begin(), keys.end(), 1);
-
-        // Shuffle keys using a fixed seed for reproducible tests.
-        mt19937 generator(42);
-        shuffle(keys.begin(), keys.end(), generator);
-
-        // Insert keys in random order.
-        for (int key : keys) {
-            check(
-                tree.insert(key, "Value_" + to_string(key)),
-                "Random insertion failed"
+            BPlusTree<int64_t, int32_t> tree(
+                allocator,
+                pool,
+                1
             );
+
+            metadataPageId = tree.getMetadataPageId();
+
+            vector<int64_t> keys(TOTAL_KEYS);
+            iota(keys.begin(), keys.end(), 1);
+
+            mt19937 generator(42);
+            shuffle(keys.begin(), keys.end(), generator);
+
+            for (int64_t key : keys) {
+                check(
+                    tree.insert(key, static_cast<int32_t>(key * 10)),
+                    "Random insertion failed"
+                );
+            }
+
+            tree.flush();
+
+            cout << "[PASS] 10,000 persistent random insertions\n";
+
+            // Test 2: Search for all inserted keys.
+            for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
+                int32_t result = -1;
+
+                check(
+                    tree.search(key, result),
+                    "Could not find inserted key"
+                );
+
+                check(
+                    result == key * 10,
+                    "Incorrect record ID returned"
+                );
+            }
+
+            cout << "[PASS] Searching all 10,000 keys\n";
+
+            // Test 3: Reject missing keys.
+            int32_t result = -1;
+
+            check(!tree.search(0, result), "Found missing key 0");
+            check(!tree.search(10001, result), "Found missing key 10001");
+
+            cout << "[PASS] Missing-key searches\n";
+
+            // Test 4: Reject duplicate keys.
+            check(
+                !tree.insert(5000, 12345),
+                "Duplicate key was accepted"
+            );
+
+            check(
+                !tree.insert(1, 12345),
+                "Duplicate first key was accepted"
+            );
+
+            check(
+                !tree.insert(10000, 12345),
+                "Duplicate last key was accepted"
+            );
+
+            cout << "[PASS] Duplicate key rejection\n";
+
+            // Test 5: Verify sorted traversal through linked leaves.
+            ostringstream capturedOutput;
+            streambuf* originalOutput = cout.rdbuf();
+
+            cout.rdbuf(capturedOutput.rdbuf());
+            tree.printAll();
+            cout.rdbuf(originalOutput);
+
+            istringstream output(capturedOutput.str());
+
+            int64_t previousKey = 0;
+            int64_t currentKey;
+            int printedCount = 0;
+
+            while (output >> currentKey) {
+                check(
+                    currentKey > previousKey,
+                    "Leaf traversal is not sorted"
+                );
+
+                previousKey = currentKey;
+                printedCount++;
+            }
+
+            check(
+                printedCount == TOTAL_KEYS,
+                "Incorrect number of keys in leaf traversal"
+            );
+
+            check(
+                previousKey == TOTAL_KEYS,
+                "Incorrect final key in leaf traversal"
+            );
+
+            cout << "[PASS] Sorted linked-leaf traversal\n";
         }
 
-        cout << "[PASS] 10,000 random insertions\n";
+        // Test 6: Reopen the database and recover the tree.
+        {
+            DiskManager disk(testFile);
+            PageAllocator allocator(disk);
+            BufferPoolManager pool(16, disk);
 
-        // Verify that every key can be found.
-        for (int key = 1; key <= TOTAL_KEYS; key++) {
-            string result;
+            BPlusTree<int64_t, int32_t> tree(
+                allocator,
+                pool,
+                1,
+                metadataPageId
+            );
 
-            check(tree.search(key, result),
-                  "Could not find inserted key");
+            // Verify keys after reopening.
+            for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
+                int32_t result = -1;
 
-            check(result == "Value_" + to_string(key),
-                  "Incorrect value returned");
+                check(
+                    tree.search(key, result),
+                    "Could not recover key after reopening"
+                );
+
+                check(
+                    result == key * 10,
+                    "Recovered record ID is incorrect"
+                );
+            }
+
+            cout << "[PASS] Recovery of 10,000 keys after reopening\n";
+
+            // Verify that duplicates remain rejected after reopening.
+            check(
+                !tree.insert(5000, 99999),
+                "Duplicate key accepted after reopening"
+            );
+
+            // Insert another key after recovery.
+            check(
+                tree.insert(10001, 100010),
+                "Insertion after reopening failed"
+            );
+
+            int32_t result = -1;
+
+            check(
+                tree.search(10001, result) && result == 100010,
+                "Could not find key inserted after reopening"
+            );
+
+            tree.flush();
+
+            cout << "[PASS] Insertions after reopening\n";
         }
 
-        cout << "[PASS] Searching all 10,000 keys\n";
+        // Test 7: Reopen again and verify the latest insertion.
+        {
+            DiskManager disk(testFile);
+            PageAllocator allocator(disk);
+            BufferPoolManager pool(16, disk);
 
-        // Verify that nonexistent keys are rejected.
-        string result;
+            BPlusTree<int64_t, int32_t> tree(
+                allocator,
+                pool,
+                1,
+                metadataPageId
+            );
 
-        check(!tree.search(0, result),
-              "Found nonexistent key 0");
+            int32_t result = -1;
 
-        check(!tree.search(10001, result),
-              "Found nonexistent key 10001");
+            check(
+                tree.search(10001, result),
+                "Could not recover the latest inserted key"
+            );
 
-        cout << "[PASS] Missing-key searches\n";
+            check(
+                result == 100010,
+                "Latest recovered value is incorrect"
+            );
 
-        // Verify that duplicate keys are rejected.
-        check(!tree.insert(5000, "Duplicate"),
-              "Duplicate key was accepted");
-
-        check(!tree.insert(1, "Duplicate"),
-              "Duplicate first key was accepted");
-
-        check(!tree.insert(10000, "Duplicate"),
-              "Duplicate last key was accepted");
-
-        cout << "[PASS] Duplicate key rejection\n";
-
-        // Verify sorted traversal through linked leaf nodes.
-        ostringstream capturedOutput;
-        streambuf* originalOutput = cout.rdbuf();
-
-        cout.rdbuf(capturedOutput.rdbuf());
-        tree.printAll();
-        cout.rdbuf(originalOutput);
-
-        istringstream output(capturedOutput.str());
-
-        int previousKey = 0;
-        int currentKey;
-        int printedCount = 0;
-
-        while (output >> currentKey) {
-            check(currentKey > previousKey,
-                  "Leaf traversal is not sorted");
-
-            previousKey = currentKey;
-            printedCount++;
+            cout << "[PASS] Latest insertion survives another restart\n";
         }
 
-        check(printedCount == TOTAL_KEYS,
-              "Incorrect number of keys in leaf traversal");
+        remove(testFile.c_str());
 
-        check(previousKey == TOTAL_KEYS,
-              "Incorrect final key in leaf traversal");
-
-        cout << "[PASS] Sorted linked-leaf traversal\n";
-
-        cout << "\nAll B+ tree stress tests passed.\n";
+        cout << "\nAll persistent B+ tree tests passed.\n";
 
         return 0;
     }
     catch (const exception& error) {
         cerr << "\n[FAIL] " << error.what() << '\n';
+
+        remove(testFile.c_str());
+
         return 1;
     }
 }
