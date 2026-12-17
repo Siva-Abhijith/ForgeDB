@@ -279,12 +279,103 @@ int main() {
                 "Could not find key inserted after reopening"
             );
 
-            tree.flush();
-
             cout << "[PASS] Insertions after reopening\n";
+
+            // Test 9: Delete existing keys.
+            check(
+                tree.erase(5000),
+                "Could not delete an existing key"
+            );
+
+            check(
+                !tree.search(5000, result),
+                "Deleted key is still searchable"
+            );
+
+            // Deleting an already deleted key must return false.
+            check(
+                !tree.erase(5000),
+                "Deleting an already deleted key should return false"
+            );
+
+            // Delete keys at different positions in the key range.
+            check(
+                tree.erase(1),
+                "Could not delete the first ordinary key"
+            );
+
+            check(
+                tree.erase(10001),
+                "Could not delete the latest inserted key"
+            );
+
+            // Delete extreme 64-bit keys.
+            check(
+                tree.erase(MIN_KEY),
+                "Could not delete minimum 64-bit key"
+            );
+
+            check(
+                tree.erase(MAX_KEY),
+                "Could not delete maximum 64-bit key"
+            );
+
+            // Verify deleted keys are no longer searchable.
+            check(
+                !tree.search(5000, result),
+                "Deleted key 5000 is still searchable"
+            );
+
+            check(
+                !tree.search(1, result),
+                "Deleted key 1 is still searchable"
+            );
+
+            check(
+                !tree.search(10001, result),
+                "Deleted key 10001 is still searchable"
+            );
+
+            check(
+                !tree.search(MIN_KEY, result),
+                "Deleted minimum key is still searchable"
+            );
+
+            check(
+                !tree.search(MAX_KEY, result),
+                "Deleted maximum key is still searchable"
+            );
+
+            // Verify neighboring keys remain searchable.
+            check(
+                tree.search(2, result) && result == 20,
+                "Neighboring key 2 was damaged by deletion"
+            );
+
+            check(
+                tree.search(5001, result) && result == 50010,
+                "Neighboring key 5001 was damaged by deletion"
+            );
+
+            check(
+                tree.search(LARGE_NEGATIVE_KEY, result) &&
+                result == 7002,
+                "Large negative key was damaged by deletion"
+            );
+
+            check(
+                tree.search(LARGE_POSITIVE_KEY, result) &&
+                result == 7003,
+                "Large positive key was damaged by deletion"
+            );
+
+            cout << "[PASS] Lazy deletion and neighboring-key searches\n";
+
+            // Persist the deletions.
+            tree.flush();
         }
 
-        // Test 8: Reopen again and verify the latest insertion.
+        // Test 8: Reopen again and verify insertion and deletion persistence.
         {
             DiskManager disk(testFile);
             PageAllocator allocator(disk);
@@ -299,22 +390,65 @@ int main() {
 
             int32_t result = -1;
 
+            // Verify deleted keys remain absent after reopening.
             check(
-                tree.search(10001, result),
-                "Could not recover the latest inserted key"
+                !tree.search(5000, result),
+                "Deleted key 5000 returned after reopening"
             );
 
             check(
-                result == 100010,
-                "Latest recovered value is incorrect"
+                !tree.search(1, result),
+                "Deleted key 1 returned after reopening"
             );
 
             check(
-                tree.search(MIN_KEY, result) && result == 7001,
-                "Extreme key was lost after second restart"
+                !tree.search(10001, result),
+                "Deleted key 10001 returned after reopening"
             );
 
-            cout << "[PASS] Latest insertion survives another restart\n";
+            check(
+                !tree.search(MIN_KEY, result),
+                "Deleted minimum key returned after reopening"
+            );
+
+            check(
+                !tree.search(MAX_KEY, result),
+                "Deleted maximum key returned after reopening"
+            );
+
+            // Verify keys that were not deleted still exist.
+            check(
+                tree.search(2, result) && result == 20,
+                "Neighboring key 2 was lost after reopening"
+            );
+
+            check(
+                tree.search(5001, result) && result == 50010,
+                "Neighboring key 5001 was lost after reopening"
+            );
+
+            check(
+                tree.search(LARGE_NEGATIVE_KEY, result) &&
+                result == 7002,
+                "Large negative key was lost after reopening"
+            );
+
+            check(
+                tree.search(LARGE_POSITIVE_KEY, result) &&
+                result == 7003,
+                "Large positive key was lost after reopening"
+            );
+
+            // The newly inserted key was deleted before this restart.
+            check(
+                !tree.search(10001, result),
+                "Deleted latest insertion returned after reopening"
+            );
+
+            cout << "[PASS] Deletions survive database reopening\n";
+            cout << "[PASS] Remaining keys survive database reopening\n";
+
+            tree.flush();
         }
 
         remove(testFile.c_str());

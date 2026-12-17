@@ -498,6 +498,40 @@ public:
             rightPageId
         );
     }
+    
+    // Deletes a key from its leaf without merging or redistributing pages.
+    bool erase(const Key& key) {
+        // Find the leaf that should contain the key.
+        uint32_t leafPageId = findLeafPage(key);
+        IndexPage leaf = readPage(leafPageId);
+
+        // Locate the key in the sorted leaf entries.
+        size_t position = 0;
+
+        while (position < leaf.header.keyCount &&
+               leaf.leafEntries[position].key < key) {
+            position++;
+        }
+
+        // The key does not exist.
+        if (position == leaf.header.keyCount ||
+            leaf.leafEntries[position].key != key) {
+            return false;
+        }
+
+        // Shift later entries left to fill the deleted entry's position.
+        for (size_t i = position; i + 1 < leaf.header.keyCount; i++) {
+            leaf.leafEntries[i] = leaf.leafEntries[i + 1];
+        }
+
+        // Reduce the number of keys stored in this leaf.
+        leaf.header.keyCount--;
+
+        // Persist the modified leaf page.
+        writePage(leaf);
+
+        return true;
+    }
 
     // Searches for a key and returns its record ID.
     bool search(const Key& key, Value& result) const {
