@@ -238,13 +238,19 @@ int main()
         modifiedPage.insertRecord(99, "UpdatedData");
         *firstPage = serializePage(modifiedPage);
 
-        // Tell the pool that page zero has unsaved changes
+        // Tell the pool that page zero has unsaved changes.
         if (!pool.markDirty(0)) {
             cerr << "FAIL: Could not mark page dirty\n";
             return 1;
         }
 
-        // Page two forces FIFO to evict page zero, the oldest page
+        // Release both pages so FIFO can evict the oldest one.
+        if (!pool.unpinPage(0) || !pool.unpinPage(1)) {
+            cerr << "FAIL: Could not unpin pages before eviction\n";
+            return 1;
+        }
+
+        // Page two should now evict page zero, the oldest page.
         PageBuffer* thirdCachedPage = pool.fetchPage(2);
 
         // Confirm that the new page was loaded successfully
@@ -413,14 +419,21 @@ int main()
         modifiedPage.insertRecord(999, "UnsavedData");
         *originalPage = serializePage(modifiedPage);
 
-        // Mark page zero as dirty
+        // Mark page zero as dirty.
         if (!pool.markDirty(0)) {
             cerr << "FAIL: Could not mark original page dirty\n";
             remove(failureTestFile.c_str());
             return 1;
         }
 
-        // Request page one, forcing eviction of page zero
+        // Release page zero so the buffer pool can attempt eviction.
+        if (!pool.unpinPage(0)) {
+            cerr << "FAIL: Could not unpin original page\n";
+            remove(failureTestFile.c_str());
+            return 1;
+        }
+
+        // Request page one, forcing eviction of page zero.
         bool writeFailed = false;
 
         try {
@@ -749,6 +762,70 @@ int main()
 
         remove(filename.c_str());
     }
+
+    
+    // Test 15: A pinned page cannot be evicted.
+    {
+        DiskManager disk(testFile);
+        BufferPoolManager pool(2, disk);
+
+        PageBuffer* page0 = pool.fetchPage(0);
+        PageBuffer* page1 = pool.fetchPage(1);
+
+        assert(page0 != nullptr);
+        assert(page1 != nullptr);
+
+        // Both frames are pinned, so another page cannot be loaded.
+        PageBuffer* page2 = pool.fetchPage(2);
+        assert(page2 == nullptr);
+
+        // No page should have been evicted.
+        assert(pool.getUsedFrameCount() == 2);
+
+        // Release page zero and retry.
+        assert(pool.unpinPage(0));
+
+        page2 = pool.fetchPage(2);
+        assert(page2 != nullptr);
+
+        // Page zero was evicted, while page one remained pinned.
+        assert(!pool.markDirty(0));
+        assert(pool.markDirty(1));
+        assert(pool.markDirty(2));
+
+        assert(pool.unpinPage(1));
+        assert(pool.unpinPage(2));
+    }
+
+    // Test 16: Fetching a cached page increases its pin count.
+    {
+        DiskManager disk(testFile);
+        BufferPoolManager pool(1, disk);
+
+        PageBuffer* first = pool.fetchPage(0);
+        PageBuffer* second = pool.fetchPage(0);
+
+        assert(first != nullptr);
+        assert(first == second);
+
+        // One unpin is not enough to release two fetches.
+        assert(pool.unpinPage(0));
+
+        // The page is still pinned and cannot be evicted.
+        assert(pool.fetchPage(1) == nullptr);
+
+        // Release the second pin.
+        assert(pool.unpinPage(0));
+
+        // The page is now eligible for eviction.
+        assert(pool.fetchPage(1) != nullptr);
+
+        // An extra unpin must not underflow the counter.
+        assert(!pool.unpinPage(0));
+
+        assert(pool.unpinPage(1));
+    }
+
     // Remove the temporary database file after all tests finish
     if (remove(testFile.c_str()) != 0)
     {

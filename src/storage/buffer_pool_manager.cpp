@@ -1,7 +1,7 @@
 
-#include "buffer_pool_manager.h"  // Provides the class declaration
+#include "buffer_pool_manager.h"
 
-// Creates the requested number of empty frames
+// Create a buffer pool with the requested number of frames.
 BufferPoolManager::BufferPoolManager(
     size_t poolSize,
     DiskManager& diskManager
@@ -11,76 +11,88 @@ BufferPoolManager::BufferPoolManager(
       frames(poolSize) {
 }
 
-// Fetches a page from memory or loads it from disk
+// Fetch a page and pin it so the buffer pool cannot evict it.
 PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
 
-    // Return the existing frame if this page is already cached
-    auto existing = pageTable.find(pageId);
+    // Reuse an existing cached page.
+    auto cached = pageTable.find(pageId);
 
-    if (existing != pageTable.end()) {
-        return &frames[existing->second].data;
+    if (cached != pageTable.end()) {
+        BufferFrame& frame = frames[cached->second];
+
+        // Prevent the pin counter from wrapping around.
+        if (frame.pinCount == numeric_limits<uint32_t>::max()) {
+            throw runtime_error("Page pin count overflow");
+        }
+
+        frame.pinCount++;
+        return &frame.data;
     }
 
-    // Find an unused frame first
-    size_t frameIndex = frames.size();
+    // Read the requested page before changing the current cache.
+    // This protects existing cached pages if the disk read fails.
+    PageBuffer loadedData{};
+    diskManager.readPage(pageId, loadedData.data());
 
-    for (size_t i = 0; i < frames.size(); i++) {
+    // Find an unused frame first.
+    size_t frameIndex = poolSize;
+
+    for (size_t i = 0; i < poolSize; i++) {
         if (!frames[i].isValid) {
             frameIndex = i;
             break;
         }
     }
 
-    // Check whether the pool is completely full
-    bool needsEviction = (frameIndex == frames.size());
+    // If no unused frame exists, find the oldest unpinned page.
+    auto victimPosition = fifoOrder.end();
 
-    // Store the victim information without removing it yet
-    uint32_t victimPageId = 0;
+    if (frameIndex == poolSize) {
+        for (auto it = fifoOrder.begin(); it != fifoOrder.end(); ++it) {
+            auto entry = pageTable.find(*it);
 
-    if (needsEviction) {
+            // Ignore stale queue entries defensively.
+            if (entry == pageTable.end()) {
+                continue;
+            }
 
-        // A zero-sized pool cannot hold any pages
-        if (fifoOrder.empty()) {
+            BufferFrame& candidate = frames[entry->second];
+
+            // Pinned pages are not eligible for eviction.
+            if (candidate.pinCount == 0) {
+                victimPosition = it;
+                frameIndex = entry->second;
+                break;
+            }
+        }
+
+        // Every frame is currently pinned.
+        if (frameIndex == poolSize) {
             return nullptr;
         }
-
-        // Identify the oldest cached page
-        victimPageId = fifoOrder.front();
-
-        // Find the frame containing that page
-        auto victim = pageTable.find(victimPageId);
-
-        if (victim == pageTable.end()) {
-            throw runtime_error("FIFO queue and page table disagree");
-        }
-
-        frameIndex = victim->second;
     }
 
-    // Load the requested page into temporary memory first
-    // If this read fails, the existing cache remains unchanged
-    PageBuffer loadedData{};
-    diskManager.readPage(pageId, loadedData.data());
+    // Save a dirty victim before replacing it.
+    if (frames[frameIndex].isValid &&
+        frames[frameIndex].isDirty) {
 
-    // Only now is it safe to save and remove the victim
-    if (needsEviction) {
+        diskManager.writePage(
+            frames[frameIndex].pageId,
+            frames[frameIndex].data.data()
+        );
+    }
 
-        BufferFrame& victimFrame = frames[frameIndex];
+    // Remove the victim only after its write succeeds.
+    if (frames[frameIndex].isValid) {
+        uint32_t victimPageId = frames[frameIndex].pageId;
 
-        // Save the victim if it contains unsaved changes
-        if (victimFrame.isDirty) {
-            diskManager.writePage(
-                victimFrame.pageId,
-                victimFrame.data.data()
-            );
-        }
-
-        // Remove the victim from the cache structures
         pageTable.erase(victimPageId);
-        fifoOrder.pop_front();
+
+        // Remove the selected FIFO entry.
+        fifoOrder.erase(victimPosition);
     }
 
-    // Store the newly loaded page in the selected frame
+    // Install the newly loaded page in the available frame.
     BufferFrame& frame = frames[frameIndex];
 
     frame.data = loadedData;
@@ -88,92 +100,101 @@ PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
     frame.isValid = true;
     frame.isDirty = false;
 
-    // Register the new page in the cache
+    // fetchPage returns a pinned page.
+    frame.pinCount = 1;
+
     pageTable[pageId] = frameIndex;
     fifoOrder.push_back(pageId);
 
-    // Return the newly loaded page
     return &frame.data;
 }
 
+// Release one pin held by the caller.
+bool BufferPoolManager::unpinPage(uint32_t pageId) {
 
-// Marks a cached page as modified
-bool BufferPoolManager::markDirty(uint32_t pageId) {
+    auto it = pageTable.find(pageId);
 
-    // Find the frame holding the requested page
-    auto found = pageTable.find(pageId);
-
-    // A page that is not cached cannot be marked dirty
-    if (found == pageTable.end()) {
+    // The page is not currently cached.
+    if (it == pageTable.end()) {
         return false;
     }
 
-    // Remember that this page must be saved before eviction
-    frames[found->second].isDirty = true;
+    BufferFrame& frame = frames[it->second];
 
+    // Prevent pin count underflow.
+    if (frame.pinCount == 0) {
+        return false;
+    }
+
+    frame.pinCount--;
     return true;
 }
 
-// Returns the configured number of frames
-size_t BufferPoolManager::getPoolSize() const {
-    return poolSize;
-}
+// Mark a cached page as modified.
+bool BufferPoolManager::markDirty(uint32_t pageId) {
 
-// Counts the frames currently holding pages
-size_t BufferPoolManager::getUsedFrameCount() const {
-    size_t usedFrames = 0;
+    auto it = pageTable.find(pageId);
 
-    // Count every occupied frame
-    for (const BufferFrame& frame : frames) {
-        if (frame.isValid) {
-            usedFrames++;
-        }
-    }
-
-    return usedFrames;
-}
-
-bool BufferPoolManager::flushPage(uint32_t pageId) {
-    // Find the page in the buffer pool.
-    auto found = pageTable.find(pageId);
-
-    // A page that is not cached cannot be flushed.
-    if (found == pageTable.end()) {
+    if (it == pageTable.end()) {
         return false;
     }
 
-    // Get the frame containing the page.
-    BufferFrame& frame = frames[found->second];
+    frames[it->second].isDirty = true;
+    return true;
+}
 
-    // No disk write is needed if the page is already clean.
+// Write one dirty cached page to disk.
+bool BufferPoolManager::flushPage(uint32_t pageId) {
+
+    auto it = pageTable.find(pageId);
+
+    if (it == pageTable.end()) {
+        return false;
+    }
+
+    BufferFrame& frame = frames[it->second];
+
     if (!frame.isDirty) {
         return true;
     }
 
-    // Write the page to disk.
-    // If this throws an exception, the page remains dirty.
-    diskManager.writePage(frame.pageId, frame.data.data());
+    // Clear the dirty flag only after the write succeeds.
+    diskManager.writePage(pageId, frame.data.data());
 
-    // Mark clean only after the write succeeds.
     frame.isDirty = false;
-
     return true;
 }
 
+// Write every dirty page to disk.
 void BufferPoolManager::flushAll() {
-    // Visit every frame in the buffer pool.
+
     for (BufferFrame& frame : frames) {
 
-        // Ignore unused frames and pages that are already clean.
         if (!frame.isValid || !frame.isDirty) {
             continue;
         }
 
-        // Save the page to disk.
-        // If this fails, the exception propagates and this page stays dirty.
+        // If a write fails, the current page remains dirty.
         diskManager.writePage(frame.pageId, frame.data.data());
 
-        // Mark clean only after a successful write.
         frame.isDirty = false;
     }
+}
+
+// Return the configured number of frames.
+size_t BufferPoolManager::getPoolSize() const {
+    return poolSize;
+}
+
+// Return the number of occupied frames.
+size_t BufferPoolManager::getUsedFrameCount() const {
+    size_t count = 0;
+
+    for (const BufferFrame& frame : frames) {
+        if (frame.isValid) {
+            count++;
+        }
+    }
+
+    return count;
 }
