@@ -33,7 +33,7 @@ add_test(
     COMMAND forgedb_tests
 )
 
-# New multi-page table tests.
+# Multi-page table tests.
 add_executable(table_tests
     tests/table_tests.cpp
     src/storage/disk_manager.cpp
@@ -124,4 +124,16 @@ target_include_directories(index_metadata_tests PRIVATE src)
 add_test(
     NAME index_metadata_tests
     COMMAND index_metadata_tests
+)
+
+# Tests for persistent table schemas and catalog metadata.
+add_executable(schema_catalog_tests
+    tests/schema_catalog_tests.cpp
+)
+
+target_include_directories(schema_catalog_tests PRIVATE src)
+
+add_test(
+    NAME schema_catalog_tests
+    COMMAND schema_catalog_tests
 )

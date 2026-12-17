@@ -2,25 +2,40 @@
 #pragma once
 
 #include <bits/stdc++.h>
+#include "schema.h"
 
 using namespace std;
 
-// Stores the page IDs owned by one table.
+// Marks an index metadata page that has not been assigned yet.
+static constexpr uint32_t NO_INDEX_METADATA_PAGE = UINT32_MAX;
+
+// Stores the persistent information owned by one table.
 struct TableInfo {
     string name;
     vector<uint32_t> pageIds;
+
+    // Schema describing the table's columns.
+    TableSchema schema;
+
+    // Page containing persistent B+ tree metadata.
+    uint32_t indexMetadataPageId = NO_INDEX_METADATA_PAGE;
 };
 
 class Catalog {
 private:
     string filename;
 
-    // Stores all registered tables.
+    // All registered tables, indexed by table name.
     unordered_map<string, TableInfo> tables;
 
-    // Validates table names.
-    bool isValidTableName(const string& name) const {
-        if (name.empty()) return false;
+    static constexpr const char* CATALOG_MAGIC = "FORGEDB_CATALOG";
+    static constexpr uint32_t CATALOG_VERSION = 2;
+
+    // Validates table and column-style identifiers.
+    bool isValidIdentifier(const string& name) const {
+        if (name.empty()) {
+            return false;
+        }
 
         if (!isalpha(static_cast<unsigned char>(name[0])) &&
             name[0] != '_') {
@@ -37,7 +52,91 @@ private:
         return true;
     }
 
-    // Saves the catalog using a temporary file.
+    // Converts a column type into its persistent numeric value.
+    uint32_t columnTypeToNumber(ColumnType type) const {
+        return static_cast<uint32_t>(type);
+    }
+
+    // Converts a persistent numeric value into a column type.
+    ColumnType numberToColumnType(uint32_t value) const {
+        if (value == static_cast<uint32_t>(ColumnType::INT64)) {
+            return ColumnType::INT64;
+        }
+
+        if (value == static_cast<uint32_t>(ColumnType::TEXT)) {
+            return ColumnType::TEXT;
+        }
+
+        throw runtime_error("Unknown column type in catalog");
+    }
+
+    // Checks that a page is not already owned by another table.
+    bool pageIsOwned(uint32_t pageId) const {
+        for (const auto& entry : tables) {
+            const TableInfo& info = entry.second;
+
+            for (uint32_t existingId : info.pageIds) {
+                if (existingId == pageId) {
+                    return true;
+                }
+            }
+
+            if (info.indexMetadataPageId == pageId) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Validates a complete table definition.
+    bool validateTableInfo(
+        const TableInfo& info,
+        string& error
+    ) const {
+        if (!isValidIdentifier(info.name)) {
+            error = "Invalid table name: " + info.name;
+            return false;
+        }
+
+        if (info.pageIds.empty()) {
+            error = "A table must own at least one data page";
+            return false;
+        }
+
+        set<uint32_t> localPageIds;
+
+        for (uint32_t pageId : info.pageIds) {
+            if (pageId == NO_INDEX_METADATA_PAGE) {
+                error = "Invalid data page ID";
+                return false;
+            }
+
+            if (!localPageIds.insert(pageId).second) {
+                error = "Duplicate data page ID";
+                return false;
+            }
+        }
+
+        if (info.indexMetadataPageId != NO_INDEX_METADATA_PAGE) {
+            if (!localPageIds.insert(info.indexMetadataPageId).second) {
+                error = "Index metadata page conflicts with a data page";
+                return false;
+            }
+        }
+
+        // Empty schemas are allowed for legacy tables.
+        if (!info.schema.columns.empty()) {
+            if (!info.schema.isValid(error)) {
+                return false;
+            }
+        }
+
+        error.clear();
+        return true;
+    }
+
+    // Saves the catalog in the version 2 format.
     void save() const {
         string temporaryFile = filename + ".tmp";
 
@@ -47,18 +146,31 @@ private:
             throw runtime_error("Could not open catalog file");
         }
 
+        file << CATALOG_MAGIC << ' ' << CATALOG_VERSION << '\n';
         file << tables.size() << '\n';
 
         for (const auto& entry : tables) {
             const TableInfo& info = entry.second;
 
-            file << info.name << ' ' << info.pageIds.size();
+            // Write table metadata.
+            file << quoted(info.name) << ' '
+                 << info.pageIds.size() << ' '
+                 << info.schema.columns.size() << ' '
+                 << info.indexMetadataPageId << '\n';
 
+            // Write the data page IDs.
             for (uint32_t pageId : info.pageIds) {
-                file << ' ' << pageId;
+                file << pageId << ' ';
             }
 
             file << '\n';
+
+            // Write the column definitions.
+            for (const ColumnDefinition& column : info.schema.columns) {
+                file << quoted(column.name) << ' '
+                     << columnTypeToNumber(column.type) << ' '
+                     << (column.isPrimaryKey ? 1 : 0) << '\n';
+            }
         }
 
         file.flush();
@@ -74,30 +186,18 @@ private:
         }
     }
 
-public:
-    explicit Catalog(const string& catalogFile = "catalog.fdb")
-        : filename(catalogFile) {
-
-        ifstream file(filename);
-
-        if (!file.is_open()) return;
-
-        size_t tableCount;
-
-        if (!(file >> tableCount)) {
-            throw runtime_error("Invalid catalog header");
-        }
-
+    // Loads the original catalog format.
+    void loadLegacy(size_t tableCount, ifstream& file) {
         for (size_t i = 0; i < tableCount; i++) {
             TableInfo info;
-            size_t pageCount;
+            size_t pageCount = 0;
 
             if (!(file >> info.name >> pageCount)) {
-                throw runtime_error("Corrupted catalog entry");
+                throw runtime_error("Corrupted legacy catalog entry");
             }
 
-            if (!isValidTableName(info.name) || pageCount == 0) {
-                throw runtime_error("Invalid table metadata");
+            if (!isValidIdentifier(info.name) || pageCount == 0) {
+                throw runtime_error("Invalid legacy table metadata");
             }
 
             set<uint32_t> localPageIds;
@@ -106,12 +206,11 @@ public:
                 uint32_t pageId;
 
                 if (!(file >> pageId)) {
-                    throw runtime_error("Invalid page ID");
+                    throw runtime_error("Invalid legacy page ID");
                 }
 
-                // A table cannot claim the same page twice.
                 if (!localPageIds.insert(pageId).second) {
-                    throw runtime_error("Duplicate page ID");
+                    throw runtime_error("Duplicate legacy page ID");
                 }
 
                 info.pageIds.push_back(pageId);
@@ -123,17 +222,147 @@ public:
 
             tables.emplace(info.name, move(info));
         }
+    }
 
-        // Ensure that no page belongs to multiple tables.
+    // Loads the version 2 catalog format.
+    void loadVersion2(ifstream& file) {
+        size_t tableCount = 0;
+
+        if (!(file >> tableCount)) {
+            throw runtime_error("Invalid catalog table count");
+        }
+
+        for (size_t i = 0; i < tableCount; i++) {
+            TableInfo info;
+            size_t pageCount = 0;
+            size_t columnCount = 0;
+
+            if (!(file >> quoted(info.name)
+                      >> pageCount
+                      >> columnCount
+                      >> info.indexMetadataPageId)) {
+                throw runtime_error("Corrupted catalog table entry");
+            }
+
+            if (pageCount == 0) {
+                throw runtime_error("Table has no data pages");
+            }
+
+            for (size_t j = 0; j < pageCount; j++) {
+                uint32_t pageId;
+
+                if (!(file >> pageId)) {
+                    throw runtime_error("Invalid catalog data page ID");
+                }
+
+                info.pageIds.push_back(pageId);
+            }
+
+            for (size_t j = 0; j < columnCount; j++) {
+                ColumnDefinition column;
+                uint32_t typeNumber = 0;
+                uint32_t primaryKeyFlag = 0;
+
+                if (!(file >> quoted(column.name)
+                          >> typeNumber
+                          >> primaryKeyFlag)) {
+                    throw runtime_error("Corrupted column definition");
+                }
+
+                if (primaryKeyFlag > 1) {
+                    throw runtime_error("Invalid primary-key flag");
+                }
+
+                column.type = numberToColumnType(typeNumber);
+                column.isPrimaryKey = (primaryKeyFlag == 1);
+
+                info.schema.columns.push_back(move(column));
+            }
+
+            string error;
+
+            if (!validateTableInfo(info, error)) {
+                throw runtime_error("Invalid table schema: " + error);
+            }
+
+            if (tables.count(info.name)) {
+                throw runtime_error("Duplicate table name");
+            }
+
+            tables.emplace(info.name, move(info));
+        }
+    }
+
+    // Ensures that no data or metadata page is shared by tables.
+    void validateGlobalPageOwnership() const {
         set<uint32_t> allPageIds;
 
         for (const auto& entry : tables) {
-            for (uint32_t pageId : entry.second.pageIds) {
+            const TableInfo& info = entry.second;
+
+            for (uint32_t pageId : info.pageIds) {
                 if (!allPageIds.insert(pageId).second) {
                     throw runtime_error("Page shared by multiple tables");
                 }
             }
+
+            if (info.indexMetadataPageId != NO_INDEX_METADATA_PAGE) {
+                if (!allPageIds.insert(info.indexMetadataPageId).second) {
+                    throw runtime_error("Index metadata page is already owned");
+                }
+            }
         }
+    }
+
+public:
+    explicit Catalog(const string& catalogFile = "catalog.fdb")
+        : filename(catalogFile) {
+
+        ifstream file(filename);
+
+        if (!file.is_open()) {
+            return;
+        }
+
+        string firstToken;
+
+        if (!(file >> firstToken)) {
+            throw runtime_error("Invalid catalog header");
+        }
+
+        if (firstToken == CATALOG_MAGIC) {
+            uint32_t version = 0;
+
+            if (!(file >> version) || version != CATALOG_VERSION) {
+                throw runtime_error("Unsupported catalog version");
+            }
+
+            loadVersion2(file);
+        }
+        else {
+            // The old format started with a numeric table count.
+            size_t tableCount = 0;
+
+            try {
+                size_t parsedLength = 0;
+                unsigned long long parsedCount =
+                    stoull(firstToken, &parsedLength);
+
+                if (parsedLength != firstToken.size() ||
+                    parsedCount > numeric_limits<size_t>::max()) {
+                    throw runtime_error("Invalid legacy catalog header");
+                }
+
+                tableCount = static_cast<size_t>(parsedCount);
+            }
+            catch (const exception&) {
+                throw runtime_error("Invalid catalog header");
+            }
+
+            loadLegacy(tableCount, file);
+        }
+
+        validateGlobalPageOwnership();
 
         string extraData;
 
@@ -142,71 +371,62 @@ public:
         }
     }
 
-    // Finds the next unused page ID.
-    uint32_t allocatePageId(uint32_t diskPageCount) const {
-        uint32_t nextPageId = diskPageCount;
-
-        // Check every page already registered in the catalog.
-        for (const auto& entry : tables) {
-            for (uint32_t pageId : entry.second.pageIds) {
-                if (pageId == UINT32_MAX) {
-                    throw runtime_error("Disk page ID limit reached");
-                }
-
-                nextPageId = max(nextPageId, pageId + 1);
-            }
-        }
-
-        return nextPageId;
-    }
-
-    // Registers a new table with its initial page.
+    // Creates a table using the legacy empty-schema interface.
     bool createTable(const string& name, uint32_t firstPageId) {
-        if (!isValidTableName(name)) {
-            throw runtime_error("Invalid table name");
-        }
-
-        if (tables.count(name)) return false;
-
-        // Reject a page that is already owned by another table.
-        for (const auto& entry : tables) {
-            for (uint32_t pageId : entry.second.pageIds) {
-                if (pageId == firstPageId) {
-                    throw runtime_error("Disk page is already allocated");
-                }
-            }
-        }
-
         TableInfo info;
         info.name = name;
         info.pageIds.push_back(firstPageId);
 
-        tables.emplace(name, info);
+        return createTable(info);
+    }
+
+    // Creates a table with a complete schema.
+    bool createTable(const TableInfo& info) {
+        if (tables.count(info.name)) {
+            return false;
+        }
+
+        string error;
+
+        if (!validateTableInfo(info, error)) {
+            throw runtime_error("Invalid table definition: " + error);
+        }
+
+        // Reject any page already owned by another table.
+        for (uint32_t pageId : info.pageIds) {
+            if (pageIsOwned(pageId)) {
+                throw runtime_error("Disk page is already allocated");
+            }
+        }
+
+        if (info.indexMetadataPageId != NO_INDEX_METADATA_PAGE &&
+            pageIsOwned(info.indexMetadataPageId)) {
+            throw runtime_error("Index metadata page is already allocated");
+        }
+
+        tables.emplace(info.name, info);
 
         try {
             save();
         }
         catch (...) {
-            tables.erase(name);
+            tables.erase(info.name);
             throw;
         }
 
         return true;
     }
 
-    // Adds a new page to an existing table.
+    // Adds a data page to an existing table.
     bool addPage(const string& name, uint32_t pageId) {
         auto it = tables.find(name);
 
-        if (it == tables.end()) return false;
+        if (it == tables.end()) {
+            return false;
+        }
 
-        // Ensure that the page is not already allocated.
-        for (const auto& entry : tables) {
-            for (uint32_t existingId : entry.second.pageIds) {
-                if (existingId == pageId) {
-                    throw runtime_error("Disk page is already allocated");
-                }
-            }
+        if (pageIsOwned(pageId)) {
+            throw runtime_error("Disk page is already allocated");
         }
 
         it->second.pageIds.push_back(pageId);
@@ -222,11 +442,74 @@ public:
         return true;
     }
 
+    // Updates a table's schema.
+    bool updateSchema(
+        const string& name,
+        const TableSchema& schema
+    ) {
+        auto it = tables.find(name);
+
+        if (it == tables.end()) {
+            return false;
+        }
+
+        string error;
+
+        if (!schema.isValid(error)) {
+            throw runtime_error("Invalid table schema: " + error);
+        }
+
+        TableSchema previousSchema = it->second.schema;
+        it->second.schema = schema;
+
+        try {
+            save();
+        }
+        catch (...) {
+            it->second.schema = move(previousSchema);
+            throw;
+        }
+
+        return true;
+    }
+
+    // Stores the metadata page ID for a table's primary-key index.
+    bool setIndexMetadataPage(
+        const string& name,
+        uint32_t metadataPageId
+    ) {
+        auto it = tables.find(name);
+
+        if (it == tables.end()) {
+            return false;
+        }
+
+        if (metadataPageId == NO_INDEX_METADATA_PAGE ||
+            pageIsOwned(metadataPageId)) {
+            throw runtime_error("Invalid or already-owned index metadata page");
+        }
+
+        uint32_t previousPageId = it->second.indexMetadataPageId;
+        it->second.indexMetadataPageId = metadataPageId;
+
+        try {
+            save();
+        }
+        catch (...) {
+            it->second.indexMetadataPageId = previousPageId;
+            throw;
+        }
+
+        return true;
+    }
+
     // Retrieves the metadata of a table.
     bool getTable(const string& name, TableInfo& result) const {
         auto it = tables.find(name);
 
-        if (it == tables.end()) return false;
+        if (it == tables.end()) {
+            return false;
+        }
 
         result = it->second;
         return true;
@@ -242,12 +525,14 @@ public:
         return tables.size();
     }
 
-    // Displays all tables and their page IDs.
+    // Displays all registered tables and their page IDs.
     void listTables() const {
         for (const auto& entry : tables) {
+            const TableInfo& info = entry.second;
+
             cout << entry.first << " | Pages: ";
 
-            for (uint32_t pageId : entry.second.pageIds) {
+            for (uint32_t pageId : info.pageIds) {
                 cout << pageId << ' ';
             }
 
