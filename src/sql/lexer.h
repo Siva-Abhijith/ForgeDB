@@ -11,7 +11,7 @@ private:
     string input;
     size_t position = 0;
 
-    // Checks whether a character is a valid identifier character.
+    // Checks whether a character is valid inside an identifier.
     bool isIdentifierChar(char ch) const {
         return isalnum(static_cast<unsigned char>(ch)) || ch == '_';
     }
@@ -57,7 +57,11 @@ private:
             {"WHERE", TokenType::WHERE},
             {"DELETE", TokenType::DELETE},
             {"UPDATE", TokenType::UPDATE},
-            {"SET", TokenType::SET}
+            {"SET", TokenType::SET},
+            {"INT64", TokenType::INT64},
+            {"TEXT", TokenType::TEXT},
+            {"PRIMARY", TokenType::PRIMARY},
+            {"KEY", TokenType::KEY}
         };
 
         auto it = keywords.find(upperWord);
@@ -69,7 +73,7 @@ private:
         return Token(TokenType::IDENTIFIER, word);
     }
 
-    // Reads an integer number.
+    // Reads a positive integer. The parser checks its 64-bit range.
     Token readNumber() {
         size_t start = position;
 
@@ -116,7 +120,7 @@ public:
     explicit Lexer(const string& sql)
         : input(sql) {}
 
-    // Converts the SQL input into a sequence of tokens.
+    // Converts SQL input into a sequence of tokens.
     vector<Token> tokenize() {
         vector<Token> tokens;
 
@@ -140,34 +144,34 @@ public:
             }
             else {
                 switch (ch) {
-                    case '*':
-                        tokens.emplace_back(TokenType::STAR, "*");
-                        break;
+                case '*':
+                    tokens.emplace_back(TokenType::STAR, "*");
+                    break;
 
-                    case ',':
-                        tokens.emplace_back(TokenType::COMMA, ",");
-                        break;
+                case ',':
+                    tokens.emplace_back(TokenType::COMMA, ",");
+                    break;
 
-                    case '(':
-                        tokens.emplace_back(TokenType::LEFT_PAREN, "(");
-                        break;
+                case '(':
+                    tokens.emplace_back(TokenType::LEFT_PAREN, "(");
+                    break;
 
-                    case ')':
-                        tokens.emplace_back(TokenType::RIGHT_PAREN, ")");
-                        break;
+                case ')':
+                    tokens.emplace_back(TokenType::RIGHT_PAREN, ")");
+                    break;
 
-                    case ';':
-                        tokens.emplace_back(TokenType::SEMICOLON, ";");
-                        break;
+                case ';':
+                    tokens.emplace_back(TokenType::SEMICOLON, ";");
+                    break;
 
-                    case '=':
-                        tokens.emplace_back(TokenType::EQUAL, "=");
-                        break;
+                case '=':
+                    tokens.emplace_back(TokenType::EQUAL, "=");
+                    break;
 
-                    default:
-                        throw runtime_error(
-                            string("Unexpected character: ") + ch
-                        );
+                default:
+                    throw runtime_error(
+                        string("Unexpected character: ") + ch
+                    );
                 }
 
                 position++;

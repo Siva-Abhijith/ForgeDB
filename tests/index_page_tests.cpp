@@ -71,8 +71,8 @@ int main() {
               "Incorrect leaf key count");
         check(loadedLeaf.leafEntries[0].key == 100,
               "Incorrect leaf key");
-        check(loadedLeaf.leafEntries[0].recordId == 1000,
-              "Incorrect leaf record ID");
+        check(loadedLeaf.leafEntries[0].recordLocation == 1000,
+              "Incorrect record location");
 
         cout << "[PASS] Leaf page serialization\n";
 
@@ -251,7 +251,9 @@ int main() {
             );
 
             updatedPage.leafEntries[0].key = 9999999999LL;
-            updatedPage.leafEntries[0].recordId = 1999;
+
+            // Update the 64-bit record location.
+            updatedPage.leafEntries[0].recordLocation = 1999;
 
             manager.writePage(updatedPage);
 
@@ -267,9 +269,10 @@ int main() {
                 "Updated 64-bit key was not persisted"
             );
 
+            // Verify the updated record location survived recovery.
             check(
-                recoveredPage.leafEntries[0].recordId == 1999,
-                "Updated record ID was not persisted"
+                recoveredPage.leafEntries[0].recordLocation == 1999,
+                "Updated record location was not persisted"
             );
         }
 

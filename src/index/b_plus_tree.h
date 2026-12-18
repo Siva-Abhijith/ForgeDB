@@ -1,4 +1,3 @@
-
 #pragma once
 
 #include <bits/stdc++.h>
@@ -10,8 +9,8 @@
 using namespace std;
 
 // A persistent B+ tree.
-// Keys are int64_t and values are int32_t record IDs.
-template <typename Key = int64_t, typename Value = int32_t>
+// Keys are int64_t and values are uint64_t packed record locations.
+template <typename Key = int64_t, typename Value = uint64_t>
 class BPlusTree {
 private:
     static_assert(
@@ -20,8 +19,8 @@ private:
     );
 
     static_assert(
-        is_same<Value, int32_t>::value,
-        "Persistent BPlusTree requires int32_t values"
+        is_same<Value, uint64_t>::value,
+        "Persistent BPlusTree requires uint64_t values"
     );
 
     PageAllocator& pageAllocator;
@@ -300,51 +299,8 @@ private:
         );
     }
 
-    // Splits an overflowing leaf page.
-    void splitLeaf(IndexPage& leaf) {
-        uint32_t rightPageId =
-            allocateIndexPage(IndexPageType::LEAF);
-
-        IndexPage rightPage = readPage(rightPageId);
-
-        size_t totalKeys = leaf.header.keyCount;
-        size_t middle = (totalKeys + 1) / 2;
-
-        rightPage.header.parentPageId =
-            leaf.header.parentPageId;
-
-        rightPage.header.keyCount =
-            static_cast<uint32_t>(totalKeys - middle);
-
-        // Move the larger half into the new leaf.
-        for (size_t i = 0; i < rightPage.header.keyCount; i++) {
-            rightPage.leafEntries[i] =
-                leaf.leafEntries[middle + i];
-        }
-
-        // Preserve the linked list of leaf pages.
-        rightPage.header.nextLeafPageId =
-            leaf.header.nextLeafPageId;
-
-        leaf.header.nextLeafPageId = rightPageId;
-        leaf.header.keyCount = static_cast<uint32_t>(middle);
-
-        // The first key in the right leaf becomes its separator.
-        Key separator = rightPage.leafEntries[0].key;
-
-        writePage(leaf);
-        writePage(rightPage);
-
-        insertIntoParent(
-            leaf.header.pageId,
-            separator,
-            rightPageId
-        );
-    }
-
 public:
-    // Creates a new tree when metadataPageId is INVALID_PAGE_ID.
-    // Otherwise, reopens an existing tree using its metadata page.
+    // Creates a new tree or reopens an existing tree using its metadata page.
     BPlusTree(
         PageAllocator& allocator,
         BufferPoolManager& pool,
@@ -392,7 +348,7 @@ public:
     BPlusTree(const BPlusTree&) = delete;
     BPlusTree& operator=(const BPlusTree&) = delete;
 
-    // Inserts a unique key and record ID.
+    // Inserts a unique key and its packed 64-bit record location.
     bool insert(const Key& key, const Value& value) {
         uint32_t leafPageId = findLeafPage(key);
         IndexPage leaf = readPage(leafPageId);
@@ -434,27 +390,14 @@ public:
             writePage(leaf);
         }
         else {
-            // Temporarily store the overflow entries in the page object.
-            leaf.header.keyCount =
-                static_cast<uint32_t>(entries.size());
-
-            // splitLeaf reads the overflow entries from this temporary page.
-            // Its serializer is only called after the split reduces the count.
-            for (size_t i = 0; i < entries.size(); i++) {
-                if (i < INDEX_PAGE_MAX_KEYS) {
-                    leaf.leafEntries[i] = entries[i];
-                }
-            }
-
-            // The 101st entry is passed separately through a temporary
-            // expanded split operation.
+            // Split the overflow entries without serializing an oversized page.
             splitOverflowLeaf(leaf, entries);
         }
 
         return true;
     }
 
-    // Splits a leaf containing 101 temporary entries.
+    // Splits a leaf containing one entry more than its page capacity.
     void splitOverflowLeaf(
         IndexPage& leaf,
         const vector<IndexLeafEntry>& entries
@@ -498,7 +441,7 @@ public:
             rightPageId
         );
     }
-    
+
     // Deletes a key from its leaf without merging or redistributing pages.
     bool erase(const Key& key) {
         // Find the leaf that should contain the key.
@@ -533,7 +476,7 @@ public:
         return true;
     }
 
-    // Searches for a key and returns its record ID.
+    // Searches for a key and returns its packed 64-bit record location.
     bool search(const Key& key, Value& result) const {
         uint32_t leafPageId = findLeafPage(key);
         IndexPage leaf = readPage(leafPageId);
@@ -550,7 +493,7 @@ public:
             return false;
         }
 
-        result = leaf.leafEntries[position].recordId;
+        result = leaf.leafEntries[position].recordLocation;
         return true;
     }
 

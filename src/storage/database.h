@@ -2,7 +2,10 @@
 #pragma once
 
 #include <bits/stdc++.h>
+
 #include "disk_manager.h"
+#include "buffer_pool_manager.h"
+#include "slotted_page_manager.h"
 #include "catalog.h"
 #include "table.h"
 #include "page_allocator.h"
@@ -11,87 +14,143 @@ using namespace std;
 
 class Database {
 private:
-    // The disk manager must outlive the allocator.
+    // Disk manager must outlive components that reference it.
     DiskManager db;
 
-    // All database components share this allocator.
+    // Shared page cache.
+    BufferPoolManager bufferPool;
+
+    // Typed record storage uses the shared buffer pool.
+    SlottedPageManager slottedPageManager;
+
+    // Allocates unique disk page IDs.
     PageAllocator pageAllocator;
 
+    // Stores table definitions and page ownership.
     Catalog catalog;
 
-    // Creates an initialized empty table page.
+    // Initializes an empty legacy page.
     void initializePage(uint32_t pageId) {
         Page emptyPage;
-
         PageBuffer buffer = serializePage(emptyPage);
-
         db.writePage(pageId, buffer.data());
     }
 
 public:
-    // Opens the database and its catalog.
     explicit Database(
         const string& databaseFile = "database.fdb",
-        const string& catalogFile = "catalog.fdb"
+        const string& catalogFile = "catalog.fdb",
+        size_t bufferPoolSize = 16
     )
         : db(databaseFile),
+          bufferPool(bufferPoolSize, db),
+          slottedPageManager(bufferPool),
           pageAllocator(db),
           catalog(catalogFile) {
     }
 
-    // Creates a new table with its own initial page.
+    // Creates a legacy table.
     bool createTable(const string& tableName) {
-
         if (catalog.tableExists(tableName)) {
             return false;
         }
 
-        // Obtain a unique page ID from the shared allocator.
         uint32_t pageId = pageAllocator.allocatePage();
-
-        // Initialize the reserved page.
         initializePage(pageId);
 
-        // Register the new table in the catalog.
-        if (!catalog.createTable(tableName, pageId)) {
-            return false;
-        }
-
-        return true;
+        return catalog.createTable(tableName, pageId);
     }
 
-    // Opens an existing table.
+    // Opens a table with the shared typed storage manager.
     unique_ptr<Table> openTable(const string& tableName) {
-
         if (!catalog.tableExists(tableName)) {
             throw runtime_error(
                 "Table does not exist: " + tableName
             );
         }
 
-        // Each table retains its own record ID counter file.
         string counterFile = tableName + "_ids.txt";
 
         return make_unique<Table>(
             db,
             catalog,
             pageAllocator,
+            slottedPageManager,
             tableName,
             counterFile
         );
     }
 
-    // Displays all registered tables.
+    // Creates a table with a typed schema.
+    bool createTable(
+        const string& tableName,
+        const TableSchema& schema
+    ) {
+        if (catalog.tableExists(tableName)) {
+            return false;
+        }
+
+        string error;
+
+        if (!schema.isValid(error)) {
+            throw runtime_error("Invalid table schema: " + error);
+        }
+
+        // Allocate and initialize the first slotted data page.
+        uint32_t pageId = pageAllocator.allocatePage();
+
+        if (!slottedPageManager.createPage(pageId)) {
+            throw runtime_error("Could not initialize typed table page");
+        }
+
+        // Store the schema and page ownership in the catalog.
+        TableInfo info;
+        info.name = tableName;
+        info.pageIds.push_back(pageId);
+        info.schema = schema;
+
+        return catalog.createTable(info);
+    }
+
+    // Provides access to the disk manager.
+    DiskManager& getDiskManager() {
+        return db;
+    }
+
+    // Provides access to the shared buffer pool.
+    BufferPoolManager& getBufferPoolManager() {
+        return bufferPool;
+    }
+
+    // Provides access to typed page storage.
+    SlottedPageManager& getSlottedPageManager() {
+        return slottedPageManager;
+    }
+
+    // Provides access to the page allocator.
+    PageAllocator& getPageAllocator() {
+        return pageAllocator;
+    }
+
+    // Provides access to the catalog.
+    Catalog& getCatalog() {
+        return catalog;
+    }
+
+    // Flushes dirty cached pages.
+    void flushAll() {
+        bufferPool.flushAll();
+    }
+
+    // Lists all registered tables.
     void listTables() const {
         catalog.listTables();
     }
 
-    // Checks whether a table exists.
     bool tableExists(const string& tableName) const {
         return catalog.tableExists(tableName);
     }
 
-    // Returns the number of registered tables.
     size_t getTableCount() const {
         return catalog.getTableCount();
     }

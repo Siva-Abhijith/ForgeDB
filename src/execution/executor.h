@@ -2,39 +2,204 @@
 #pragma once
 
 #include <bits/stdc++.h>
+
 #include "storage/database.h"
+#include "storage/indexed_table.h"
 #include "sql/parser.h"
 
 using namespace std;
 
-// Executes parsed SQL statements using the Database storage layer.
+// Executes parsed SQL statements using ForgeDB storage.
 class Executor {
 private:
     Database& database;
 
+    // Generates a deterministic index ID from the table name.
+    uint32_t getIndexId(const string& tableName) const {
+        uint32_t hash = 2166136261u;
+
+        for (unsigned char ch : tableName) {
+            hash ^= ch;
+            hash *= 16777619u;
+        }
+
+        return hash == 0 ? 1 : hash;
+    }
+
+    // Retrieves table metadata using the Catalog API.
+    bool getTableInfo(
+        const string& tableName,
+        TableInfo& info
+    ) const {
+        return database.getCatalog().getTable(tableName, info);
+    }
+
+    // Returns true only when the table has a typed schema.
+    bool isTypedTable(const string& tableName) const {
+        TableInfo info;
+
+        return getTableInfo(tableName, info) &&
+               !info.schema.columns.empty();
+    }
+
+    // Converts parsed columns into storage schema definitions.
+    TableSchema convertSchema(const Statement& statement) {
+        TableSchema schema;
+
+        for (const auto& parsedColumn : statement.columns) {
+            ColumnDefinition column;
+
+            column.name = parsedColumn.name;
+
+            if (parsedColumn.type == ParsedColumnType::INT64) {
+                column.type = ColumnType::INT64;
+            }
+            else {
+                column.type = ColumnType::TEXT;
+            }
+
+            column.isPrimaryKey = parsedColumn.isPrimaryKey;
+
+            schema.columns.push_back(column);
+        }
+
+        return schema;
+    }
+
+    // Converts parsed SQL values into storage values.
+    Row convertRow(const Statement& statement) {
+        Row row;
+
+        for (const auto& value : statement.values) {
+            if (holds_alternative<int64_t>(value)) {
+                row.push_back(get<int64_t>(value));
+            }
+            else {
+                row.push_back(get<string>(value));
+            }
+        }
+
+        return row;
+    }
+
+    // Opens a typed table and its persistent primary-key index.
+    unique_ptr<IndexedTable> openIndexedTable(
+        const string& tableName,
+        unique_ptr<Table>& table
+    ) {
+        table = database.openTable(tableName);
+
+        return make_unique<IndexedTable>(
+            *table,
+            database.getCatalog(),
+            database.getPageAllocator(),
+            database.getBufferPoolManager(),
+            getIndexId(tableName)
+        );
+    }
+
     // Executes CREATE TABLE.
     void executeCreate(const Statement& statement) {
-        bool created = database.createTable(statement.tableName);
+        if (!statement.hasTypedSchema) {
+            bool created = database.createTable(statement.tableName);
 
-        if (!created) {
+            if (!created) {
+                cout << "Table already exists: "
+                     << statement.tableName << '\n';
+                return;
+            }
+
+            cout << "Table created: "
+                 << statement.tableName << '\n';
+            return;
+        }
+
+        TableSchema schema = convertSchema(statement);
+
+        if (!database.createTable(statement.tableName, schema)) {
             cout << "Table already exists: "
                  << statement.tableName << '\n';
             return;
         }
 
-        cout << "Table created: "
+        // Opening the indexed table initializes its primary-key index.
+        unique_ptr<Table> table;
+
+        auto indexed = openIndexedTable(
+            statement.tableName,
+            table
+        );
+
+        indexed->flush();
+        database.flushAll();
+
+        cout << "Typed table created: "
              << statement.tableName << '\n';
+        cout << "Primary-key index initialized.\n";
     }
 
-    // Executes INSERT INTO.
-    void executeInsert(const Statement& statement) {
-        // Open the requested table.
+    // Executes INSERT INTO for typed tables.
+    void executeTypedInsert(const Statement& statement) {
+        TableInfo info;
+
+        if (!getTableInfo(statement.tableName, info)) {
+            throw runtime_error("Table metadata not found");
+        }
+
+        Row row = convertRow(statement);
+
+        if (row.size() != info.schema.columns.size()) {
+            throw runtime_error(
+                "INSERT value count does not match table schema"
+            );
+        }
+
+        int primaryKeyIndex = info.schema.getPrimaryKeyIndex();
+
+        if (primaryKeyIndex < 0) {
+            throw runtime_error("Table has no primary key");
+        }
+
+        if (!holds_alternative<int64_t>(
+                row[static_cast<size_t>(primaryKeyIndex)])) {
+            throw runtime_error("Primary key must be an INT64 value");
+        }
+
+        int64_t primaryKey =
+            get<int64_t>(row[static_cast<size_t>(primaryKeyIndex)]);
+
+        unique_ptr<Table> table;
+
+        auto indexed = openIndexedTable(
+            statement.tableName,
+            table
+        );
+
+        string error;
+
+        if (!indexed->insert(primaryKey, row, error)) {
+            throw runtime_error("Indexed insertion failed: " + error);
+        }
+
+        indexed->flush();
+        database.flushAll();
+
+        cout << "Record inserted successfully.\n";
+        cout << "Primary key: " << primaryKey << '\n';
+    }
+
+    // Executes INSERT INTO for legacy tables.
+    void executeLegacyInsert(const Statement& statement) {
         auto table = database.openTable(statement.tableName);
 
-        // Generate the record name from the parsed value.
-        string name = statement.stringValue;
+        if (statement.values.size() != 1 ||
+            !holds_alternative<string>(statement.values[0])) {
+            throw runtime_error(
+                "Legacy tables accept one TEXT value per INSERT"
+            );
+        }
 
-        // Insert the record and let the table generate its ID.
+        string name = get<string>(statement.values[0]);
         int assignedId = -1;
 
         if (!table->insertRecord(name, assignedId)) {
@@ -45,11 +210,83 @@ private:
         cout << "Generated ID: " << assignedId << '\n';
     }
 
+    // Executes INSERT INTO.
+    void executeInsert(const Statement& statement) {
+        if (isTypedTable(statement.tableName)) {
+            executeTypedInsert(statement);
+        }
+        else {
+            executeLegacyInsert(statement);
+        }
+    }
+
     // Executes SELECT * FROM.
     void executeSelect(const Statement& statement) {
+        // Only typed tables use the primary-key index.
+        if (isTypedTable(statement.tableName)) {
+            TableInfo info;
+
+            if (!getTableInfo(statement.tableName, info)) {
+                throw runtime_error("Table metadata not found");
+            }
+
+            if (!statement.hasWhere) {
+                throw runtime_error(
+                    "Typed table full scan is not implemented yet"
+                );
+            }
+
+            int primaryKeyIndex = info.schema.getPrimaryKeyIndex();
+
+            if (primaryKeyIndex < 0) {
+                throw runtime_error("Table has no primary key");
+            }
+
+            if (statement.columnName !=
+                info.schema.columns[
+                    static_cast<size_t>(primaryKeyIndex)
+                ].name) {
+                throw runtime_error(
+                    "Only primary-key WHERE conditions are supported"
+                );
+            }
+
+            unique_ptr<Table> table;
+
+            auto indexed = openIndexedTable(
+                statement.tableName,
+                table
+            );
+
+            Row result;
+            string error;
+
+            if (!indexed->search(statement.int64Value, result, error)) {
+                cout << "No matching record found.\n";
+                return;
+            }
+
+            cout << "Record found:\n";
+
+            for (size_t i = 0; i < info.schema.columns.size(); i++) {
+                cout << info.schema.columns[i].name << ": ";
+
+                if (holds_alternative<int64_t>(result[i])) {
+                    cout << get<int64_t>(result[i]);
+                }
+                else {
+                    cout << get<string>(result[i]);
+                }
+
+                cout << '\n';
+            }
+
+            return;
+        }
+
+        // Preserve the original legacy SELECT behavior.
         auto table = database.openTable(statement.tableName);
 
-        // A WHERE condition searches for one record by ID.
         if (statement.hasWhere) {
             if (statement.columnName != "id") {
                 throw runtime_error("Only WHERE id is supported");
@@ -68,7 +305,6 @@ private:
             return;
         }
 
-        // Without WHERE, display every record.
         table->printAll();
     }
 
@@ -76,10 +312,55 @@ private:
     void executeDelete(const Statement& statement) {
         if (!statement.hasWhere) {
             throw runtime_error(
-                "DELETE requires a WHERE id condition"
+                "DELETE requires a WHERE primary-key condition"
             );
         }
 
+        // Only typed tables use indexed deletion.
+        if (isTypedTable(statement.tableName)) {
+            TableInfo info;
+
+            if (!getTableInfo(statement.tableName, info)) {
+                throw runtime_error("Table metadata not found");
+            }
+
+            int primaryKeyIndex = info.schema.getPrimaryKeyIndex();
+
+            if (primaryKeyIndex < 0) {
+                throw runtime_error("Table has no primary key");
+            }
+
+            if (statement.columnName !=
+                info.schema.columns[
+                    static_cast<size_t>(primaryKeyIndex)
+                ].name) {
+                throw runtime_error(
+                    "Only primary-key WHERE conditions are supported"
+                );
+            }
+
+            unique_ptr<Table> table;
+
+            auto indexed = openIndexedTable(
+                statement.tableName,
+                table
+            );
+
+            string error;
+
+            if (!indexed->erase(statement.int64Value, error)) {
+                cout << "No matching record found.\n";
+                return;
+            }
+
+            indexed->flush();
+            database.flushAll();
+
+            cout << "Record deleted successfully.\n";
+            return;
+        }
+
+        // Preserve the original legacy DELETE behavior.
         if (statement.columnName != "id") {
             throw runtime_error("Only WHERE id is supported");
         }

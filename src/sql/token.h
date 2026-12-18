@@ -19,6 +19,12 @@ enum class TokenType {
     UPDATE,
     SET,
 
+    // Data types and constraints.
+    INT64,
+    TEXT,
+    PRIMARY,
+    KEY,
+
     IDENTIFIER,
     STRING_LITERAL,
     NUMBER,
@@ -56,6 +62,10 @@ inline string tokenTypeToString(TokenType type) {
         case TokenType::DELETE: return "DELETE";
         case TokenType::UPDATE: return "UPDATE";
         case TokenType::SET: return "SET";
+        case TokenType::INT64: return "INT64";
+        case TokenType::TEXT: return "TEXT";
+        case TokenType::PRIMARY: return "PRIMARY";
+        case TokenType::KEY: return "KEY";
         case TokenType::IDENTIFIER: return "IDENTIFIER";
         case TokenType::STRING_LITERAL: return "STRING_LITERAL";
         case TokenType::NUMBER: return "NUMBER";

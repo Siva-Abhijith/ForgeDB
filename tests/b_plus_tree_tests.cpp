@@ -1,6 +1,6 @@
-
 #include <bits/stdc++.h>
 #include "index/b_plus_tree.h"
+#include "storage/record_location.h"
 
 using namespace std;
 
@@ -25,6 +25,31 @@ int main() {
     uint32_t metadataPageId = INVALID_PAGE_ID;
 
     try {
+        // Test packed page/slot locations across the full 32-bit ranges.
+        const uint32_t testPageId = 0xFEDCBA98U;
+        const uint32_t testSlotId = 0x87654321U;
+        const uint64_t packedLocation =
+            encodeRecordLocation(testPageId, testSlotId);
+
+        check(
+            decodeRecordPageId(packedLocation) == testPageId,
+            "Packed record page ID did not round-trip"
+        );
+
+        check(
+            decodeRecordSlotId(packedLocation) == testSlotId,
+            "Packed record slot ID did not round-trip"
+        );
+
+        check(
+            packedLocation > static_cast<uint64_t>(
+                numeric_limits<uint32_t>::max()
+            ),
+            "Packed record location did not retain 64-bit range"
+        );
+
+        cout << "[PASS] 64-bit record-location packing and unpacking\n";
+
         remove(testFile.c_str());
 
         // Test 1: Insert keys using a very small buffer pool.
@@ -35,7 +60,7 @@ int main() {
             // Three frames force frequent page eviction.
             BufferPoolManager pool(3, disk);
 
-            BPlusTree<int64_t, int32_t> tree(
+            BPlusTree<int64_t, uint64_t> tree(
                 allocator,
                 pool,
                 1
@@ -45,7 +70,7 @@ int main() {
 
             // Insert extreme and large 64-bit keys.
             check(
-                tree.insert(MIN_KEY, 7001),
+                tree.insert(MIN_KEY, packedLocation),
                 "Could not insert minimum 64-bit key"
             );
 
@@ -78,7 +103,7 @@ int main() {
             // Insert ordinary keys in random order.
             for (int64_t key : keys) {
                 check(
-                    tree.insert(key, static_cast<int32_t>(key * 10)),
+                    tree.insert(key, static_cast<uint64_t>(key * 10)),
                     "Random insertion failed"
                 );
             }
@@ -87,7 +112,7 @@ int main() {
 
             // Test 2: Search for every ordinary key.
             for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
-                int32_t result = -1;
+                uint64_t result = 0;
 
                 check(
                     tree.search(key, result),
@@ -95,7 +120,7 @@ int main() {
                 );
 
                 check(
-                    result == key * 10,
+                    result == static_cast<uint64_t>(key * 10),
                     "Incorrect value returned"
                 );
             }
@@ -103,10 +128,10 @@ int main() {
             cout << "[PASS] Searching all 10,000 ordinary keys\n";
 
             // Test 3: Search for extreme keys.
-            int32_t result = -1;
+            uint64_t result = 0;
 
             check(
-                tree.search(MIN_KEY, result) && result == 7001,
+                tree.search(MIN_KEY, result) && result == packedLocation,
                 "Minimum 64-bit key lookup failed"
             );
 
@@ -213,7 +238,7 @@ int main() {
             PageAllocator allocator(disk);
             BufferPoolManager pool(3, disk);
 
-            BPlusTree<int64_t, int32_t> tree(
+            BPlusTree<int64_t, uint64_t> tree(
                 allocator,
                 pool,
                 1,
@@ -222,7 +247,7 @@ int main() {
 
             // Recover all ordinary keys.
             for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
-                int32_t result = -1;
+                uint64_t result = 0;
 
                 check(
                     tree.search(key, result),
@@ -230,16 +255,16 @@ int main() {
                 );
 
                 check(
-                    result == key * 10,
+                    result == static_cast<uint64_t>(key * 10),
                     "Recovered value is incorrect"
                 );
             }
 
             // Recover the extreme keys.
-            int32_t result = -1;
+            uint64_t result = 0;
 
             check(
-                tree.search(MIN_KEY, result) && result == 7001,
+                tree.search(MIN_KEY, result) && result == packedLocation,
                 "Could not recover minimum key"
             );
 
@@ -281,7 +306,7 @@ int main() {
 
             cout << "[PASS] Insertions after reopening\n";
 
-            // Test 9: Delete existing keys.
+            // Test 8: Delete existing keys.
             check(
                 tree.erase(5000),
                 "Could not delete an existing key"
@@ -375,20 +400,20 @@ int main() {
             tree.flush();
         }
 
-        // Test 8: Reopen again and verify insertion and deletion persistence.
+        // Test 9: Reopen again and verify insertion and deletion persistence.
         {
             DiskManager disk(testFile);
             PageAllocator allocator(disk);
             BufferPoolManager pool(3, disk);
 
-            BPlusTree<int64_t, int32_t> tree(
+            BPlusTree<int64_t, uint64_t> tree(
                 allocator,
                 pool,
                 1,
                 metadataPageId
             );
 
-            int32_t result = -1;
+            uint64_t result = 0;
 
             // Verify deleted keys remain absent after reopening.
             check(
