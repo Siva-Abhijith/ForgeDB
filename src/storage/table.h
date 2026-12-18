@@ -2,10 +2,13 @@
 #pragma once
 
 #include <bits/stdc++.h>
+
 #include "page.h"
 #include "disk_manager.h"
 #include "catalog.h"
 #include "page_allocator.h"
+#include "slotted_page_manager.h"
+#include "record_codec.h"
 
 using namespace std;
 
@@ -15,18 +18,27 @@ private:
     Catalog& catalog;
     PageAllocator& pageAllocator;
 
+    // Null for tables opened through the legacy constructor.
+    SlottedPageManager* slottedPageManager = nullptr;
+
     string tableName;
     string nextIdFile;
 
     int nextId = 1;
 
+    // Legacy storage.
     vector<Page> pages;
+
+    // Shared by both legacy and typed tables.
     vector<uint32_t> pageIds;
 
-    // Saves the next available record ID.
+    // Typed storage metadata.
+    TableSchema schema;
+    bool typedStorage = false;
+
+    // Saves the next available legacy record ID.
     void saveNextId(int id) {
         string temporaryFile = nextIdFile + ".tmp";
-
         ofstream file(temporaryFile, ios::trunc);
 
         if (!file.is_open()) {
@@ -47,7 +59,7 @@ private:
         }
     }
 
-    // Loads the saved next record ID.
+    // Loads the saved next legacy record ID.
     bool loadNextId(int& id) {
         ifstream file(nextIdFile);
 
@@ -65,7 +77,7 @@ private:
         return true;
     }
 
-    // Checks whether a live record with this ID exists.
+    // Checks whether a legacy record ID already exists.
     bool idExists(int id) const {
         Record record;
 
@@ -83,32 +95,28 @@ private:
         return false;
     }
 
-    // Loads only the pages assigned to this table.
-    void loadPages() {
-        TableInfo info;
-
-        if (!catalog.getTable(tableName, info)) {
-            throw runtime_error("Table does not exist: " + tableName);
-        }
-
+    // Loads the legacy pages belonging to this table.
+    void loadLegacyPages() {
         pages.clear();
-        pageIds = info.pageIds;
 
         uint32_t diskPageCount = db.getPageCount();
 
         for (uint32_t pageId : pageIds) {
             if (pageId >= diskPageCount) {
-                throw runtime_error("Table references a missing disk page");
+                throw runtime_error(
+                    "Table references a missing disk page"
+                );
             }
 
             PageBuffer buffer{};
-
             db.readPage(pageId, buffer.data());
 
             Page loadedPage;
 
             if (!deserializePage(buffer, loadedPage)) {
-                throw runtime_error("Invalid page data found on disk");
+                throw runtime_error(
+                    "Invalid legacy page data found on disk"
+                );
             }
 
             pages.push_back(loadedPage);
@@ -119,7 +127,58 @@ private:
         }
     }
 
-    // Restores the next available record ID.
+    // Validates all persistent slotted pages belonging to this table.
+    void validateTypedPages() {
+        if (slottedPageManager == nullptr) {
+            throw runtime_error(
+                "Typed table requires a SlottedPageManager"
+            );
+        }
+
+        if (pageIds.empty()) {
+            throw runtime_error("Typed table has no allocated pages");
+        }
+
+        uint32_t diskPageCount = db.getPageCount();
+
+        for (uint32_t pageId : pageIds) {
+            if (pageId >= diskPageCount) {
+                throw runtime_error(
+                    "Typed table references a missing disk page"
+                );
+            }
+
+            SlottedPage page;
+
+            if (!slottedPageManager->readPage(pageId, page)) {
+                throw runtime_error(
+                    "Invalid typed page data found on disk"
+                );
+            }
+        }
+    }
+
+    // Loads the table definition and selects its storage format.
+    void loadTable() {
+        TableInfo info;
+
+        if (!catalog.getTable(tableName, info)) {
+            throw runtime_error("Table does not exist: " + tableName);
+        }
+
+        pageIds = info.pageIds;
+        schema = info.schema;
+        typedStorage = !schema.columns.empty();
+
+        if (typedStorage) {
+            validateTypedPages();
+        } else {
+            loadLegacyPages();
+            restoreNextId();
+        }
+    }
+
+    // Restores the next available legacy record ID.
     void restoreNextId() {
         int highestNextId = 1;
         Record record;
@@ -131,8 +190,7 @@ private:
                 if (currentPage.readRecord(i, record)) {
                     if (record.id == INT_MAX) {
                         highestNextId = INT_MAX;
-                    }
-                    else if (record.id >= highestNextId) {
+                    } else if (record.id >= highestNextId) {
                         highestNextId = record.id + 1;
                     }
                 }
@@ -143,20 +201,24 @@ private:
 
         if (loadNextId(storedNextId)) {
             nextId = max(highestNextId, storedNextId);
-        }
-        else {
+        } else {
             nextId = highestNextId;
             saveNextId(nextId);
         }
 
-        // Avoid reusing an ID already present in the table.
         while (nextId < INT_MAX && idExists(nextId)) {
             nextId++;
         }
     }
 
+    // Checks whether a page belongs to this table.
+    bool ownsPage(uint32_t pageId) const {
+        return find(pageIds.begin(), pageIds.end(), pageId)
+               != pageIds.end();
+    }
+
 public:
-    // Opens an existing table using the shared page allocator.
+    // Legacy constructor. Preserves existing tests and callers.
     Table(
         DiskManager& database,
         Catalog& databaseCatalog,
@@ -170,13 +232,31 @@ public:
           tableName(name),
           nextIdFile(counterFile) {
 
-        loadPages();
-        restoreNextId();
+        loadTable();
     }
 
-    // Inserts a record into an available page.
+    // Typed constructor. Uses the database's shared page manager.
+    Table(
+        DiskManager& database,
+        Catalog& databaseCatalog,
+        PageAllocator& allocator,
+        SlottedPageManager& pageManager,
+        const string& name,
+        const string& counterFile
+    )
+        : db(database),
+          catalog(databaseCatalog),
+          pageAllocator(allocator),
+          slottedPageManager(&pageManager),
+          tableName(name),
+          nextIdFile(counterFile) {
+
+        loadTable();
+    }
+
+    // Inserts a legacy string record.
     bool insertRecord(const string& name, int& assignedId) {
-        if (nextId == INT_MAX) {
+        if (typedStorage || nextId == INT_MAX) {
             return false;
         }
 
@@ -188,7 +268,6 @@ public:
             nextId++;
         }
 
-        // Find the first page with an unused slot.
         size_t targetIndex = pages.size();
 
         for (size_t i = 0; i < pages.size(); i++) {
@@ -198,16 +277,14 @@ public:
             }
         }
 
-        bool creatingNewPage = (targetIndex == pages.size());
+        bool creatingNewPage = targetIndex == pages.size();
 
         Page updatedPage;
         uint32_t targetPageId;
 
         if (creatingNewPage) {
-            // Reserve a unique page through the shared allocator.
             targetPageId = pageAllocator.allocatePage();
-        }
-        else {
+        } else {
             updatedPage = pages[targetIndex];
             targetPageId = pageIds[targetIndex];
         }
@@ -218,11 +295,9 @@ public:
             return false;
         }
 
-        // Persist the new page contents first.
         PageBuffer buffer = serializePage(updatedPage);
         db.writePage(targetPageId, buffer.data());
 
-        // Register the page only after its contents are written.
         if (creatingNewPage) {
             if (!catalog.addPage(tableName, targetPageId)) {
                 throw runtime_error("Could not register new table page");
@@ -230,28 +305,171 @@ public:
 
             pages.push_back(updatedPage);
             pageIds.push_back(targetPageId);
-        }
-        else {
+        } else {
             pages[targetIndex] = updatedPage;
         }
 
-        // Save the next ID after the record has been persisted.
-        if (idToInsert == INT_MAX - 1) {
-            nextId = INT_MAX;
-        }
-        else {
-            nextId = idToInsert + 1;
-        }
-
+        nextId = idToInsert + 1;
         saveNextId(nextId);
 
         assignedId = idToInsert;
-
         return true;
     }
 
-    // Prints all live records in ascending ID order.
+    // Inserts a typed row and returns its persistent page and slot.
+    bool insertRow(
+        const Row& row,
+        uint32_t& pageId,
+        uint32_t& slotId,
+        string& error
+    ) {
+        if (!typedStorage || slottedPageManager == nullptr) {
+            error = "Typed insertion requires a typed table";
+            return false;
+        }
+
+        // Encode and validate the row before touching any page.
+        vector<uint8_t> payload;
+
+        if (!encodeRecord(schema, row, payload, error)) {
+            return false;
+        }
+
+        // Search existing pages for enough free space.
+        for (uint32_t existingPageId : pageIds) {
+            SlottedPage page;
+
+            if (!slottedPageManager->readPage(existingPageId, page)) {
+                error = "Could not read typed data page";
+                return false;
+            }
+
+            if (!page.canInsert(payload.size())) {
+                continue;
+            }
+
+            uint32_t insertedSlot = 0;
+
+            if (!slottedPageManager->insertRecord(
+                    existingPageId,
+                    payload,
+                    insertedSlot)) {
+                error = "Could not insert typed record";
+                return false;
+            }
+
+            pageId = existingPageId;
+            slotId = insertedSlot;
+            error.clear();
+            return true;
+        }
+
+        // No existing page has enough space. Allocate a new one.
+        uint32_t newPageId = pageAllocator.allocatePage();
+
+        if (!slottedPageManager->createPage(newPageId)) {
+            error = "Could not initialize new typed data page";
+            return false;
+        }
+
+        uint32_t insertedSlot = 0;
+
+        if (!slottedPageManager->insertRecord(
+                newPageId,
+                payload,
+                insertedSlot)) {
+            error = "Could not insert record into new typed page";
+            return false;
+        }
+
+        // Register the page after its first record is persisted.
+        if (!catalog.addPage(tableName, newPageId)) {
+            error = "Could not register new typed data page";
+            return false;
+        }
+
+        pageIds.push_back(newPageId);
+
+        pageId = newPageId;
+        slotId = insertedSlot;
+        error.clear();
+        return true;
+    }
+
+    // Reads a typed row using its persistent page and slot location.
+    bool readRow(
+        uint32_t pageId,
+        uint32_t slotId,
+        Row& row,
+        string& error
+    ) {
+        row.clear();
+
+        if (!typedStorage || slottedPageManager == nullptr) {
+            error = "Typed reading requires a typed table";
+            return false;
+        }
+
+        if (!ownsPage(pageId)) {
+            error = "Page does not belong to this table";
+            return false;
+        }
+
+        vector<uint8_t> payload;
+
+        if (!slottedPageManager->readRecord(
+                pageId,
+                slotId,
+                payload)) {
+            error = "Record not found at the specified location";
+            return false;
+        }
+
+        return decodeRecord(schema, payload, row, error);
+    }
+
+    // Deletes a typed row using its persistent page and slot location.
+    bool deleteRow(
+        uint32_t pageId,
+        uint32_t slotId,
+        string& error
+    ) {
+        if (!typedStorage || slottedPageManager == nullptr) {
+            error = "Typed deletion requires a typed table";
+            return false;
+        }
+
+        if (!ownsPage(pageId)) {
+            error = "Page does not belong to this table";
+            return false;
+        }
+
+        if (!slottedPageManager->deleteRecord(pageId, slotId)) {
+            error = "Could not delete typed record";
+            return false;
+        }
+
+        error.clear();
+        return true;
+    }
+
+    // Returns the schema of this table.
+    const TableSchema& getSchema() const {
+        return schema;
+    }
+
+    // Reports whether this table uses typed storage.
+    bool usesTypedStorage() const {
+        return typedStorage;
+    }
+
+    // Prints all legacy records in ascending ID order.
     void printAll() const {
+        if (typedStorage) {
+            cout << "Typed table: use readRow() to retrieve records\n";
+            return;
+        }
+
         vector<Record> records;
         Record record;
 
@@ -280,8 +498,12 @@ public:
         cout << "Total records: " << records.size() << '\n';
     }
 
-    // Searches for a live record by ID.
+    // Searches for a legacy record by ID.
     bool findRecord(int id, Record& result) const {
+        if (typedStorage) {
+            return false;
+        }
+
         for (const Page& currentPage : pages) {
             for (uint32_t i = 0;
                  i < currentPage.getSlotCount(); i++) {
@@ -296,13 +518,16 @@ public:
         return false;
     }
 
-    // Finds the stable page ID and slot for a record.
-    // These values can later be stored in the B+ tree.
+    // Finds the stable location of a legacy record.
     bool findRecordLocation(
         int id,
         uint32_t& pageId,
         uint32_t& slot
     ) const {
+        if (typedStorage) {
+            return false;
+        }
+
         Record record;
 
         for (size_t pageIndex = 0;
@@ -317,7 +542,6 @@ public:
 
                     pageId = pageIds[pageIndex];
                     slot = i;
-
                     return true;
                 }
             }
@@ -326,9 +550,12 @@ public:
         return false;
     }
 
-    // Deletes a record by marking its slot empty.
-    // Other records never move, preserving their locations.
+    // Deletes a legacy record by ID.
     bool deleteRecord(int id) {
+        if (typedStorage) {
+            return false;
+        }
+
         for (size_t pageIndex = 0;
              pageIndex < pages.size();
              pageIndex++) {
@@ -344,18 +571,14 @@ public:
                 }
 
                 if (record.id == id) {
-                    // Mark the slot empty without shifting records.
                     if (!updatedPage.deleteRecord(i)) {
                         return false;
                     }
 
-                    // Persist the changed page.
                     PageBuffer buffer = serializePage(updatedPage);
-
                     db.writePage(pageIds[pageIndex], buffer.data());
 
                     pages[pageIndex] = updatedPage;
-
                     return true;
                 }
             }
@@ -366,18 +589,75 @@ public:
 
     // Returns the number of pages owned by this table.
     size_t getPageCount() const {
-        return pages.size();
+        return pageIds.size();
     }
 
-    // Returns the number of live records in this table.
+    // Returns the number of live records.
     size_t getRecordCount() const {
         size_t total = 0;
 
-        for (const Page& currentPage : pages) {
-            total += currentPage.getLiveRecordCount();
+        if (!typedStorage) {
+            for (const Page& currentPage : pages) {
+                total += currentPage.getLiveRecordCount();
+            }
+
+            return total;
+        }
+
+        for (uint32_t pageId : pageIds) {
+            SlottedPage page;
+
+            if (slottedPageManager->readPage(pageId, page)) {
+                total += page.getLiveRecordCount();
+            }
         }
 
         return total;
+    }
+    // Scans every live record in the table and returns decoded rows.
+    // This deliberately does not use the primary-key B+ tree.
+    bool scanRows(vector<Row>& rows, string& error) {
+        rows.clear();
+
+        if (!typedStorage || slottedPageManager == nullptr) {
+            error = "Full scan requires a typed table";
+            return false;
+        }
+
+        for (uint32_t pageId : pageIds) {
+            SlottedPage page;
+
+            if (!slottedPageManager->readPage(pageId, page)) {
+                error = "Could not read page during full scan";
+                rows.clear();
+                return false;
+            }
+
+            // Visit every slot, skipping deleted records.
+            for (uint32_t slotId = 0;
+                slotId < page.getSlotCount();
+                slotId++) {
+
+                vector<uint8_t> payload;
+
+                if (!slottedPageManager->readRecord(
+                        pageId, slotId, payload)) {
+                    continue;
+                }
+
+                Row row;
+
+                if (!decodeRecord(schema, payload, row, error)) {
+                    rows.clear();
+                    return false;
+                }
+
+                rows.push_back(row);
+            }
+        }
+
+        error.clear();
+        return true;
     }
 
     // Returns this table's name.

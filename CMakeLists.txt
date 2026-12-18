@@ -27,63 +27,47 @@ add_executable(forgedb_tests
 )
 
 target_include_directories(forgedb_tests PRIVATE src)
-
-add_test(
-    NAME storage_tests
-    COMMAND forgedb_tests
-)
+add_test(NAME storage_tests COMMAND forgedb_tests)
 
 # Multi-page table tests.
 add_executable(table_tests
     tests/table_tests.cpp
     src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
 )
 
 target_include_directories(table_tests PRIVATE src)
-
-add_test(
-    NAME table_tests
-    COMMAND table_tests
-)
+add_test(NAME table_tests COMMAND table_tests)
 
 # Database and catalog integration tests.
 add_executable(database_tests
     tests/database_tests.cpp
     src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
 )
 
 target_include_directories(database_tests PRIVATE src)
-
-add_test(
-    NAME database_tests
-    COMMAND database_tests
-)
+add_test(NAME database_tests COMMAND database_tests)
 
 # Tests for multiple independent tables.
 add_executable(multi_table_tests
     tests/multi_table_tests.cpp
     src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
 )
 
 target_include_directories(multi_table_tests PRIVATE src)
-
-add_test(
-    NAME multi_table_tests
-    COMMAND multi_table_tests
-)
+add_test(NAME multi_table_tests COMMAND multi_table_tests)
 
 # SQL executor tests.
 add_executable(executor_tests
     tests/executor_tests.cpp
     src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
 )
 
 target_include_directories(executor_tests PRIVATE src)
-
-add_test(
-    NAME executor_tests
-    COMMAND executor_tests
-)
+add_test(NAME executor_tests COMMAND executor_tests)
 
 # Persistent B+ tree index tests.
 add_executable(b_plus_tree_tests
@@ -93,11 +77,7 @@ add_executable(b_plus_tree_tests
 )
 
 target_include_directories(b_plus_tree_tests PRIVATE src)
-
-add_test(
-    NAME b_plus_tree_tests
-    COMMAND b_plus_tree_tests
-)
+add_test(NAME b_plus_tree_tests COMMAND b_plus_tree_tests)
 
 # Tests for index page serialization and persistent page management.
 add_executable(index_page_tests
@@ -106,11 +86,7 @@ add_executable(index_page_tests
 )
 
 target_include_directories(index_page_tests PRIVATE src)
-
-add_test(
-    NAME index_page_tests
-    COMMAND index_page_tests
-)
+add_test(NAME index_page_tests COMMAND index_page_tests)
 
 # Tests for persistent index metadata.
 add_executable(index_metadata_tests
@@ -120,11 +96,7 @@ add_executable(index_metadata_tests
 )
 
 target_include_directories(index_metadata_tests PRIVATE src)
-
-add_test(
-    NAME index_metadata_tests
-    COMMAND index_metadata_tests
-)
+add_test(NAME index_metadata_tests COMMAND index_metadata_tests)
 
 # Tests for persistent table schemas and catalog metadata.
 add_executable(schema_catalog_tests
@@ -132,8 +104,64 @@ add_executable(schema_catalog_tests
 )
 
 target_include_directories(schema_catalog_tests PRIVATE src)
+add_test(NAME schema_catalog_tests COMMAND schema_catalog_tests)
+
+# Tests typed record encoding and decoding.
+add_executable(record_codec_tests
+    tests/record_codec_tests.cpp
+)
+
+target_include_directories(record_codec_tests PRIVATE src)
+add_test(NAME record_codec_tests COMMAND record_codec_tests)
+
+# Tests variable-length slotted page storage.
+add_executable(slotted_page_tests
+    tests/slotted_page_tests.cpp
+)
+
+target_include_directories(slotted_page_tests PRIVATE src)
+add_test(NAME slotted_page_tests COMMAND slotted_page_tests)
+
+# Tests persistent slotted-page storage.
+add_executable(slotted_page_manager_tests
+    tests/slotted_page_manager_tests.cpp
+    src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
+)
+
+target_include_directories(slotted_page_manager_tests PRIVATE src)
+add_test(NAME slotted_page_manager_tests COMMAND slotted_page_manager_tests)
+
+add_executable(typed_table_tests
+    tests/typed_table_tests.cpp
+    src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
+)
+
+target_include_directories(typed_table_tests PRIVATE src)
+
+add_test(NAME typed_table_tests COMMAND typed_table_tests)
+
+# Tests for typed table storage with persistent primary-key indexing.
+add_executable(indexed_table_tests
+    tests/indexed_table_tests.cpp
+    src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
+)
+
+target_include_directories(indexed_table_tests PRIVATE src)
 
 add_test(
-    NAME schema_catalog_tests
-    COMMAND schema_catalog_tests
+    NAME indexed_table_tests
+    COMMAND indexed_table_tests
 )
+
+# Benchmark indexed lookup against full-table scanning.
+add_executable(benchmark_tests
+    tests/benchmark_tests.cpp
+    src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
+)
+
+target_include_directories(benchmark_tests PRIVATE src)
+
