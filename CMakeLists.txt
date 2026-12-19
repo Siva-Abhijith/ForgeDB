@@ -165,3 +165,19 @@ add_executable(benchmark_tests
 
 target_include_directories(benchmark_tests PRIVATE src)
 
+# TCP server executable.
+add_executable(forgedb_server
+    src/server_main.cpp
+    src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
+)
+
+target_include_directories(forgedb_server PRIVATE src)
+
+add_executable(index_lookup_benchmark
+    tests/index_lookup_benchmark.cpp
+    src/storage/disk_manager.cpp
+    src/storage/buffer_pool_manager.cpp
+)
+
+target_include_directories(index_lookup_benchmark PRIVATE src)

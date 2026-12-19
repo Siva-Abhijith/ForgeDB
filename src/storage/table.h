@@ -462,20 +462,22 @@ public:
     bool usesTypedStorage() const {
         return typedStorage;
     }
-
+        
     // Prints all legacy records in ascending ID order.
-    void printAll() const {
+    // The output stream defaults to cout for backward compatibility.
+    void printAll(ostream& output = cout) const {
         if (typedStorage) {
-            cout << "Typed table: use readRow() to retrieve records\n";
+            output << "Typed table: use readRow() to retrieve records\n";
             return;
         }
 
         vector<Record> records;
         Record record;
 
+        // Collect all live records.
         for (const Page& currentPage : pages) {
             for (uint32_t i = 0;
-                 i < currentPage.getSlotCount(); i++) {
+                i < currentPage.getSlotCount(); i++) {
 
                 if (currentPage.readRecord(i, record)) {
                     records.push_back(record);
@@ -483,6 +485,7 @@ public:
             }
         }
 
+        // Sort records by their IDs.
         sort(
             records.begin(),
             records.end(),
@@ -491,12 +494,14 @@ public:
             }
         );
 
+        // Write records to the selected output stream.
         for (const Record& item : records) {
-            cout << item.id << " - " << item.name << '\n';
+            output << item.id << " - " << item.name << '\n';
         }
 
-        cout << "Total records: " << records.size() << '\n';
+        output << "Total records: " << records.size() << '\n';
     }
+
 
     // Searches for a legacy record by ID.
     bool findRecord(int id, Record& result) const {

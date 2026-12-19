@@ -14,6 +14,9 @@ class Executor {
 private:
     Database& database;
 
+    // Output destination can be the terminal or a string stream.
+    ostream& output;
+
     // Generates a deterministic index ID from the table name.
     uint32_t getIndexId(const string& tableName) const {
         uint32_t hash = 2166136261u;
@@ -59,7 +62,6 @@ private:
             }
 
             column.isPrimaryKey = parsedColumn.isPrimaryKey;
-
             schema.columns.push_back(column);
         }
 
@@ -104,21 +106,21 @@ private:
             bool created = database.createTable(statement.tableName);
 
             if (!created) {
-                cout << "Table already exists: "
-                     << statement.tableName << '\n';
+                output << "Table already exists: "
+                       << statement.tableName << '\n';
                 return;
             }
 
-            cout << "Table created: "
-                 << statement.tableName << '\n';
+            output << "Table created: "
+                   << statement.tableName << '\n';
             return;
         }
 
         TableSchema schema = convertSchema(statement);
 
         if (!database.createTable(statement.tableName, schema)) {
-            cout << "Table already exists: "
-                 << statement.tableName << '\n';
+            output << "Table already exists: "
+                   << statement.tableName << '\n';
             return;
         }
 
@@ -133,9 +135,9 @@ private:
         indexed->flush();
         database.flushAll();
 
-        cout << "Typed table created: "
-             << statement.tableName << '\n';
-        cout << "Primary-key index initialized.\n";
+        output << "Typed table created: "
+               << statement.tableName << '\n';
+        output << "Primary-key index initialized.\n";
     }
 
     // Executes INSERT INTO for typed tables.
@@ -184,8 +186,8 @@ private:
         indexed->flush();
         database.flushAll();
 
-        cout << "Record inserted successfully.\n";
-        cout << "Primary key: " << primaryKey << '\n';
+        output << "Record inserted successfully.\n";
+        output << "Primary key: " << primaryKey << '\n';
     }
 
     // Executes INSERT INTO for legacy tables.
@@ -206,8 +208,8 @@ private:
             throw runtime_error("Could not insert record");
         }
 
-        cout << "Record inserted successfully.\n";
-        cout << "Generated ID: " << assignedId << '\n';
+        output << "Record inserted successfully.\n";
+        output << "Generated ID: " << assignedId << '\n';
     }
 
     // Executes INSERT INTO.
@@ -262,23 +264,23 @@ private:
             string error;
 
             if (!indexed->search(statement.int64Value, result, error)) {
-                cout << "No matching record found.\n";
+                output << "No matching record found.\n";
                 return;
             }
 
-            cout << "Record found:\n";
+            output << "Record found:\n";
 
             for (size_t i = 0; i < info.schema.columns.size(); i++) {
-                cout << info.schema.columns[i].name << ": ";
+                output << info.schema.columns[i].name << ": ";
 
                 if (holds_alternative<int64_t>(result[i])) {
-                    cout << get<int64_t>(result[i]);
+                    output << get<int64_t>(result[i]);
                 }
                 else {
-                    cout << get<string>(result[i]);
+                    output << get<string>(result[i]);
                 }
 
-                cout << '\n';
+                output << '\n';
             }
 
             return;
@@ -295,17 +297,18 @@ private:
             Record result;
 
             if (table->findRecord(statement.numberValue, result)) {
-                cout << "ID: " << result.id
-                     << " | Name: " << result.name << '\n';
+                output << "ID: " << result.id
+                       << " | Name: " << result.name << '\n';
             }
             else {
-                cout << "No matching record found.\n";
+                output << "No matching record found.\n";
             }
 
             return;
         }
 
-        table->printAll();
+        // Send legacy table output to the configured executor stream.
+        table->printAll(output);
     }
 
     // Executes DELETE FROM.
@@ -349,14 +352,14 @@ private:
             string error;
 
             if (!indexed->erase(statement.int64Value, error)) {
-                cout << "No matching record found.\n";
+                output << "No matching record found.\n";
                 return;
             }
 
             indexed->flush();
             database.flushAll();
 
-            cout << "Record deleted successfully.\n";
+            output << "Record deleted successfully.\n";
             return;
         }
 
@@ -368,17 +371,23 @@ private:
         auto table = database.openTable(statement.tableName);
 
         if (table->deleteRecord(statement.numberValue)) {
-            cout << "Record deleted successfully.\n";
+            output << "Record deleted successfully.\n";
         }
         else {
-            cout << "No matching record found.\n";
+            output << "No matching record found.\n";
         }
     }
 
 public:
-    // The executor uses an existing Database instance.
+    // Existing callers continue using standard terminal output.
     explicit Executor(Database& databaseInstance)
-        : database(databaseInstance) {}
+        : database(databaseInstance),
+          output(cout) {}
+
+    // Allows callers to select a different output destination.
+    Executor(Database& databaseInstance, ostream& outputStream)
+        : database(databaseInstance),
+          output(outputStream) {}
 
     // Dispatches a parsed statement to the correct operation.
     void execute(const Statement& statement) {

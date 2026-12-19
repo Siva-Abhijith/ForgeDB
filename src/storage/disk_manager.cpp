@@ -1,111 +1,143 @@
 
-#include <bits/stdc++.h>  // Provides file streams, exceptions, and standard utilities
-#include "disk_manager.h"  // Provides the DiskManager class declaration
+#include "disk_manager.h"
 
-using namespace std;  // Lets us use standard library names directly
+#include <cerrno>
+#include <cstring>
+#include <stdexcept>
+#include <limits>
 
-// Initializes the DiskManager with the database filename
-DiskManager::DiskManager(const string& filename)
-    : filename(filename) {  // Copies the supplied filename into the member variable
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+// Opens the database file once and keeps it open.
+DiskManager::DiskManager(const std::string& filename)
+    : filename(filename) {
+
+    fileDescriptor = open(
+        filename.c_str(),
+        O_RDWR | O_CREAT,
+        0644
+    );
+
+    if (fileDescriptor < 0) {
+        throw std::runtime_error(
+            std::string("Could not open database file: ") +
+            std::strerror(errno)
+        );
+    }
 }
 
-// Writes one complete page to the database file
+// Releases the file descriptor when DiskManager is destroyed.
+DiskManager::~DiskManager() {
+    if (fileDescriptor >= 0) {
+        close(fileDescriptor);
+        fileDescriptor = -1;
+    }
+}
+
+// Writes one complete page using the existing file descriptor.
 void DiskManager::writePage(uint32_t pageId, const char* data) {
-    // ios::in -> read mode
-    // ios::out -> write mode
-    // ios::binary -> binary mode  
-    // Open the existing database file for reading and writing in binary mode
-    fstream file(filename, ios::in | ios::out | ios::binary);
 
-    // If the file does not exist or could not be opened, try creating it
-    if (!file.is_open()) {
-        file.open(filename, ios::out | ios::binary);  // Create the file
+    // Calculate the byte position of the requested page.
+    uint64_t offset =
+        static_cast<uint64_t>(pageId) * PAGE_SIZE;
 
-        file.close();  // Close it before reopening with read and write access
+    size_t totalWritten = 0;
 
-        file.open(filename, ios::in | ios::out | ios::binary);
+    // Handle partial writes and interrupted system calls.
+    while (totalWritten < PAGE_SIZE) {
+
+        ssize_t written = pwrite(
+            fileDescriptor,
+            data + totalWritten,
+            PAGE_SIZE - totalWritten,
+            static_cast<off_t>(offset + totalWritten)
+        );
+
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+
+        if (written <= 0) {
+            throw std::runtime_error(
+                std::string("Failed to write database page: ") +
+                std::strerror(errno)
+            );
+        }
+
+        totalWritten += static_cast<size_t>(written);
     }
 
-    // Stop if the database file still cannot be opened
-    if (!file.is_open()) {
-        throw runtime_error("Could not open database file");
-    }
-
-    // Calculate the byte position where this page begins
-    streamoff offset = static_cast<streamoff>(pageId) * PAGE_SIZE;
-
-    // Move the write position to the beginning of the requested page
-    file.seekp(offset);
-
-    // Stop if the file position could not be changed
-    if (!file) {
-        throw runtime_error("Could not seek to database page");
-    }
-
-    // Write exactly PAGE_SIZE bytes from the supplied memory buffer
-    file.write(data, PAGE_SIZE);
-
-    // Ask the stream to send buffered data to the operating system
-    file.flush();
-
-    // Detect write or flush failures
-    if (!file) {
-        throw runtime_error("Failed to write database page");
+    // Preserve durability by synchronizing the file after each page write.
+    if (fsync(fileDescriptor) < 0) {
+        throw std::runtime_error(
+            std::string("Failed to synchronize database file: ") +
+            std::strerror(errno)
+        );
     }
 }
 
-// Reads one complete page from the database file
+// Reads one complete page using the existing file descriptor.
 void DiskManager::readPage(uint32_t pageId, char* data) {
 
-    // Open the database file for binary reading only
-    ifstream file(filename, ios::in | ios::binary);
+    uint64_t offset =
+        static_cast<uint64_t>(pageId) * PAGE_SIZE;
 
-    // Stop if the database file cannot be opened
-    if (!file.is_open()) {
-        throw runtime_error("Could not open database file");
-    }
+    size_t totalRead = 0;
 
-    // Calculate the byte position where this page begins
-    streamoff offset = static_cast<streamoff>(pageId) * PAGE_SIZE;
+    // Handle partial reads and interrupted system calls.
+    while (totalRead < PAGE_SIZE) {
 
-    // Move the read position to the beginning of the requested page
-    file.seekg(offset);
+        ssize_t bytesRead = pread(
+            fileDescriptor,
+            data + totalRead,
+            PAGE_SIZE - totalRead,
+            static_cast<off_t>(offset + totalRead)
+        );
 
-    // Stop if the file position could not be changed
-    if (!file) {
-        throw runtime_error("Could not seek to database page");
-    }
+        if (bytesRead < 0 && errno == EINTR) {
+            continue;
+        }
 
-    // Read exactly PAGE_SIZE bytes into the supplied memory buffer
-    file.read(data, PAGE_SIZE);
+        if (bytesRead <= 0) {
+            throw std::runtime_error(
+                "Could not read complete database page"
+            );
+        }
 
-    // Check how many bytes were actually read
-    if (file.gcount() != PAGE_SIZE) {
-        throw runtime_error("Could not read complete database page");
+        totalRead += static_cast<size_t>(bytesRead);
     }
 }
 
+// Returns the number of complete pages in the database file.
 uint32_t DiskManager::getPageCount() const {
-    // Open the database file in binary mode.
-    ifstream file(filename, ios::binary | ios::ate);
 
-    if (!file.is_open()) {
-        return 0;
+    struct stat fileInfo{};
+
+    // Read file metadata without reopening the file.
+    if (fstat(fileDescriptor, &fileInfo) < 0) {
+        throw std::runtime_error(
+            std::string("Could not determine database file size: ") +
+            std::strerror(errno)
+        );
     }
 
-    // Get the total database file size.
-    streampos fileSize = file.tellg();
+    uint64_t fileSize =
+        static_cast<uint64_t>(fileInfo.st_size);
 
-    if (fileSize < 0) {
-        throw runtime_error("Could not determine database file size");
+    if (fileSize % PAGE_SIZE != 0) {
+        throw std::runtime_error(
+            "Database file contains an incomplete page"
+        );
     }
 
-    // Every complete page occupies exactly PAGE_SIZE bytes.
-    uint64_t size = static_cast<uint64_t>(fileSize);
+    uint64_t pageCount = fileSize / PAGE_SIZE;
 
-    if (size % PAGE_SIZE != 0) {
-        throw runtime_error("Database file contains an incomplete page");
+    if (pageCount > std::numeric_limits<uint32_t>::max()) {
+        throw std::runtime_error("Database contains too many pages");
     }
 
-    return static_cast<uint32_t>(size / PAGE_SIZE);
+    return static_cast<uint32_t>(pageCount);
 }

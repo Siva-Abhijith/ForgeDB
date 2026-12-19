@@ -1,28 +1,36 @@
 
-#pragma once  // Prevents this header from being included multiple times
+#pragma once
 
-#include <bits/stdc++.h>  // Provides standard C++ library features
-#include "page.h"  // Provides PAGE_SIZE and page-related definitions
+#include <cstdint>
+#include <string>
 
-using namespace std;  // Lets us use string instead of std::string
+#include "page.h"
 
+// Manages persistent database pages using a reusable file descriptor.
 class DiskManager {
 public:
-    // Return the number of complete pages currently stored on disk.
-    uint32_t getPageCount() const;
-    
-    // Stores the database filename
-    explicit DiskManager(const string& filename);
+    // Open or create the database file.
+    explicit DiskManager(const std::string& filename);
 
-    // Allows safe use of DiskManager subclasses
-    virtual ~DiskManager() = default;
+    // Close the database file.
+    virtual ~DiskManager();
 
-    // Writes one page to disk
+    // Prevent accidental copying of the file descriptor.
+    DiskManager(const DiskManager&) = delete;
+    DiskManager& operator=(const DiskManager&) = delete;
+
+    // Write one complete page to disk.
     virtual void writePage(uint32_t pageId, const char* data);
 
-    // Reads one page from disk
+    // Read one complete page from disk.
     virtual void readPage(uint32_t pageId, char* data);
 
+    // Return the number of complete pages stored on disk.
+    uint32_t getPageCount() const;
+
 private:
-    string filename;
+    std::string filename;
+
+    // Reused file descriptor.
+    int fileDescriptor = -1;
 };

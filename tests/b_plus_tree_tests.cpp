@@ -11,6 +11,239 @@ void check(bool condition, const string& message) {
     }
 }
 
+// Test B+ tree behavior under ascending and descending insertion orders.
+void testOrderedInsertions(bool ascending) {
+    const string testFile = ascending
+        ? "b_plus_tree_ascending_test.db"
+        : "b_plus_tree_descending_test.db";
+
+    const int TOTAL_KEYS = 5000;
+    const uint32_t METADATA_PAGE_ID = 1;
+
+    remove(testFile.c_str());
+
+    try {
+        uint32_t metadataPageId = INVALID_PAGE_ID;
+
+        // Create a fresh tree with a small buffer pool.
+        {
+            DiskManager disk(testFile);
+            PageAllocator allocator(disk);
+            BufferPoolManager pool(3, disk);
+
+            BPlusTree<int64_t, uint64_t> tree(
+                allocator,
+                pool,
+                METADATA_PAGE_ID
+            );
+
+            metadataPageId = tree.getMetadataPageId();
+
+            // Insert keys in the selected order.
+            for (int i = 0; i < TOTAL_KEYS; i++) {
+                int64_t key = ascending
+                    ? i + 1
+                    : TOTAL_KEYS - i;
+
+                check(
+                    tree.insert(key, static_cast<uint64_t>(key * 10)),
+                    "Ordered insertion failed"
+                );
+            }
+
+            // Verify every inserted key.
+            for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
+                uint64_t result = 0;
+
+                check(
+                    tree.search(key, result),
+                    "Ordered insertion key could not be found"
+                );
+
+                check(
+                    result == static_cast<uint64_t>(key * 10),
+                    "Ordered insertion returned incorrect value"
+                );
+            }
+
+            tree.flush();
+        }
+
+        // Reopen the tree and verify persistence.
+        {
+            DiskManager disk(testFile);
+            PageAllocator allocator(disk);
+            BufferPoolManager pool(3, disk);
+
+            BPlusTree<int64_t, uint64_t> tree(
+                allocator,
+                pool,
+                METADATA_PAGE_ID,
+                metadataPageId
+            );
+
+            for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
+                uint64_t result = 0;
+
+                check(
+                    tree.search(key, result),
+                    "Ordered key missing after restart"
+                );
+
+                check(
+                    result == static_cast<uint64_t>(key * 10),
+                    "Ordered key value changed after restart"
+                );
+            }
+
+            tree.flush();
+        }
+
+        cout << "[PASS] "
+             << (ascending ? "Ascending" : "Descending")
+             << " insertion of " << TOTAL_KEYS
+             << " keys and restart recovery\n";
+
+        remove(testFile.c_str());
+    }
+    catch (...) {
+        remove(testFile.c_str());
+        throw;
+    }
+}
+
+
+// Stress-test random deletion while checking all surviving keys.
+
+ // Stress-test random deletion and verify persistence after restart.
+void testRandomDeletions() {
+    const string testFile = "b_plus_tree_random_delete_test.db";
+    const int TOTAL_KEYS = 10000;
+
+    // Keep the deletion order available across restart scopes.
+    vector<int64_t> keys(TOTAL_KEYS);
+    iota(keys.begin(), keys.end(), 1);
+
+    mt19937 generator(12345);
+    shuffle(keys.begin(), keys.end(), generator);
+
+    uint32_t metadataPageId = INVALID_PAGE_ID;
+
+    remove(testFile.c_str());
+
+    try {
+        // Create the tree and perform random deletions.
+        {
+            DiskManager disk(testFile);
+            PageAllocator allocator(disk);
+            BufferPoolManager pool(3, disk);
+
+            BPlusTree<int64_t, uint64_t> tree(
+                allocator,
+                pool,
+                1
+            );
+
+            metadataPageId = tree.getMetadataPageId();
+
+            // Insert all keys.
+            for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
+                check(
+                    tree.insert(key, static_cast<uint64_t>(key * 10)),
+                    "Initial insertion failed during deletion test"
+                );
+            }
+
+            // Delete half the keys in random order.
+            for (int i = 0; i < TOTAL_KEYS / 2; i++) {
+                check(
+                    tree.erase(keys[i]),
+                    "Random deletion failed"
+                );
+            }
+
+            // Verify every key before restart.
+            uint64_t result = 0;
+
+            for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
+                bool wasDeleted = find(
+                    keys.begin(),
+                    keys.begin() + TOTAL_KEYS / 2,
+                    key
+                ) != keys.begin() + TOTAL_KEYS / 2;
+
+                bool found = tree.search(key, result);
+
+                check(
+                    found != wasDeleted,
+                    "Random deletion produced incorrect search state"
+                );
+
+                if (found) {
+                    check(
+                        result == static_cast<uint64_t>(key * 10),
+                        "Surviving key returned incorrect value"
+                    );
+                }
+            }
+
+            tree.flush();
+        }
+
+        cout << "[PASS] 5,000 random deletions and survivor verification\n";
+
+        // Reopen the same tree and verify deletion persistence.
+        {
+            DiskManager disk(testFile);
+            PageAllocator allocator(disk);
+            BufferPoolManager pool(3, disk);
+
+            BPlusTree<int64_t, uint64_t> tree(
+                allocator,
+                pool,
+                1,
+                metadataPageId
+            );
+
+            uint64_t result = 0;
+
+            // Verify all deleted and surviving keys after restart.
+            for (int64_t key = 1; key <= TOTAL_KEYS; key++) {
+                bool wasDeleted = find(
+                    keys.begin(),
+                    keys.begin() + TOTAL_KEYS / 2,
+                    key
+                ) != keys.begin() + TOTAL_KEYS / 2;
+
+                bool found = tree.search(key, result);
+
+                check(
+                    found != wasDeleted,
+                    "Random deletion state changed after restart"
+                );
+
+                if (found) {
+                    check(
+                        result == static_cast<uint64_t>(key * 10),
+                        "Surviving key value changed after restart"
+                    );
+                }
+            }
+
+            tree.flush();
+        }
+
+        cout << "[PASS] Random deletion persistence after restart\n";
+
+        remove(testFile.c_str());
+    }
+    catch (...) {
+        remove(testFile.c_str());
+        throw;
+    }
+}
+
+
 int main() {
     const string testFile = "persistent_b_plus_tree_test.db";
 
@@ -475,6 +708,12 @@ int main() {
 
             tree.flush();
         }
+        // Test insertion orders that can expose different split patterns.
+        testOrderedInsertions(true);
+        testOrderedInsertions(false);
+        
+        // Test random deletion and surviving-key integrity.    
+        testRandomDeletions();
 
         remove(testFile.c_str());
 
