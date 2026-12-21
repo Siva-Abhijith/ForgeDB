@@ -61,14 +61,18 @@ private:
         return page;
     }
 
-    // Writes an index page through the buffer pool.
+    // Writes an index page into the buffer pool.
+    // The page is marked dirty and persisted later during eviction or flush().
     void writePage(const IndexPage& page) {
+
         if (page.header.pageId == INVALID_PAGE_ID) {
             throw runtime_error("Cannot write index page without page ID");
         }
 
+        // Serialize the page into its fixed-size disk representation.
         PageBuffer serialized = serializeIndexPage(page);
 
+        // Fetch the cached page or load it from disk.
         PageBuffer* buffer =
             bufferPool.fetchPage(page.header.pageId);
 
@@ -77,12 +81,15 @@ private:
         }
 
         try {
+            // Update the cached page.
             *buffer = serialized;
 
+            // Mark it dirty so the buffer pool knows it needs persistence.
             if (!bufferPool.markDirty(page.header.pageId)) {
                 throw runtime_error("Could not mark index page dirty");
             }
 
+            // Release the pin after modifying the page.
             if (!bufferPool.unpinPage(page.header.pageId)) {
                 throw runtime_error("Could not unpin index page");
             }
@@ -92,10 +99,8 @@ private:
             throw;
         }
 
-        // Persist this page before returning.
-        if (!bufferPool.flushPage(page.header.pageId)) {
-            throw runtime_error("Could not flush index page");
-        }
+        // Do not synchronously write every individual modification.
+        // Dirty pages are persisted during eviction or flushAll().
     }
 
     // Allocates and initializes a new index page.
