@@ -1,36 +1,49 @@
-
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 
 #include "page.h"
+#include "database_file_header.h"
 
-// Manages persistent database pages using a reusable file descriptor.
 class DiskManager {
 public:
-    // Open or create the database file.
     explicit DiskManager(const std::string& filename);
-
-    // Close the database file.
     virtual ~DiskManager();
 
-    // Prevent accidental copying of the file descriptor.
     DiskManager(const DiskManager&) = delete;
     DiskManager& operator=(const DiskManager&) = delete;
 
-    // Write one complete page to disk.
     virtual void writePage(uint32_t pageId, const char* data);
-
-    // Read one complete page from disk.
     virtual void readPage(uint32_t pageId, char* data);
 
-    // Return the number of complete pages stored on disk.
+    // Returns the number of logical data pages, excluding the file header.
     uint32_t getPageCount() const;
+
+    // Returns the unique identity of this database file.
+    const std::array<uint8_t, 16>& getDatabaseId() const;
 
 private:
     std::string filename;
-
-    // Reused file descriptor.
     int fileDescriptor = -1;
+
+    DatabaseFileHeader databaseHeader;
+
+    // Write all requested bytes, handling partial writes.
+    void writeFullyAt(
+        const char* data,
+        uint64_t size,
+        uint64_t offset
+    );
+
+    // Read all requested bytes, handling partial reads.
+    void readFullyAt(
+        char* data,
+        uint64_t size,
+        uint64_t offset
+    );
+
+    // Initialize or validate the database file header.
+    void initializeOrValidateHeader();
 };

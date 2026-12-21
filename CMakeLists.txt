@@ -85,6 +85,19 @@ add_executable(index_page_tests
     src/storage/disk_manager.cpp
 )
 
+# Tests for the versioned database file header.
+add_executable(database_file_header_tests
+    tests/database_file_header_tests.cpp
+    src/storage/disk_manager.cpp
+)
+
+target_include_directories(database_file_header_tests PRIVATE src)
+
+add_test(
+    NAME database_file_header_tests
+    COMMAND database_file_header_tests
+)
+
 target_include_directories(index_page_tests PRIVATE src)
 add_test(NAME index_page_tests COMMAND index_page_tests)
 
