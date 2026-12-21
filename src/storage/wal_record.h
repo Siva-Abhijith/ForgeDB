@@ -1,6 +1,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -31,6 +32,9 @@ static constexpr uint32_t WAL_MAX_PAYLOAD_SIZE = 16 * 1024 * 1024;
 // Used by records that do not refer to a database page.
 static constexpr uint32_t WAL_NO_PAGE_ID = UINT32_MAX;
 
+// Database page size in bytes.
+static constexpr size_t WAL_PAGE_IMAGE_SIZE = 4096;
+
 // In-memory representation of a WAL record.
 struct WalRecord {
     WalRecordType type = WalRecordType::BEGIN;
@@ -51,6 +55,12 @@ struct WalRecord {
     std::vector<uint8_t> payload;
 };
 
+// Full before-and-after images for a page update.
+struct WalPageUpdatePayload {
+    std::array<uint8_t, WAL_PAGE_IMAGE_SIZE> beforeImage{};
+    std::array<uint8_t, WAL_PAGE_IMAGE_SIZE> afterImage{};
+};
+
 // Serialize a WAL record into its on-disk byte representation.
 std::vector<uint8_t> serializeWalRecord(const WalRecord& record);
 
@@ -60,6 +70,19 @@ bool deserializeWalRecord(
     const uint8_t* data,
     size_t size,
     WalRecord& record,
+    std::string* error = nullptr
+);
+
+// Serialize page images as before-image followed by after-image.
+std::vector<uint8_t> serializePageUpdatePayload(
+    const WalPageUpdatePayload& payload
+);
+
+// Decode a page update payload.
+// Returns false unless the payload contains exactly two page images.
+bool deserializePageUpdatePayload(
+    const std::vector<uint8_t>& payload,
+    WalPageUpdatePayload& result,
     std::string* error = nullptr
 );
 

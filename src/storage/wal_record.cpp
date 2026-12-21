@@ -4,6 +4,8 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
+#include <algorithm>
 
 // WAL header byte offsets.
 namespace {
@@ -18,22 +20,18 @@ constexpr size_t PAGE_ID_OFFSET = 28;
 constexpr size_t PREVIOUS_LSN_OFFSET = 32;
 constexpr size_t CHECKSUM_OFFSET = 40;
 
+// A page update contains exactly two complete page images.
+constexpr size_t WAL_PAGE_UPDATE_PAYLOAD_SIZE =
+    WAL_PAGE_IMAGE_SIZE * 2;
+
 // Write a 16-bit integer in little-endian format.
-void writeUint16(
-    uint8_t* buffer,
-    size_t offset,
-    uint16_t value
-) {
+void writeUint16(uint8_t* buffer, size_t offset, uint16_t value) {
     buffer[offset] = static_cast<uint8_t>(value);
     buffer[offset + 1] = static_cast<uint8_t>(value >> 8);
 }
 
 // Write a 32-bit integer in little-endian format.
-void writeUint32(
-    uint8_t* buffer,
-    size_t offset,
-    uint32_t value
-) {
+void writeUint32(uint8_t* buffer, size_t offset, uint32_t value) {
     for (int i = 0; i < 4; i++) {
         buffer[offset + i] =
             static_cast<uint8_t>(value >> (i * 8));
@@ -41,11 +39,7 @@ void writeUint32(
 }
 
 // Write a 64-bit integer in little-endian format.
-void writeUint64(
-    uint8_t* buffer,
-    size_t offset,
-    uint64_t value
-) {
+void writeUint64(uint8_t* buffer, size_t offset, uint64_t value) {
     for (int i = 0; i < 8; i++) {
         buffer[offset + i] =
             static_cast<uint8_t>(value >> (i * 8));
@@ -53,10 +47,7 @@ void writeUint64(
 }
 
 // Read a 16-bit little-endian integer.
-uint16_t readUint16(
-    const uint8_t* buffer,
-    size_t offset
-) {
+uint16_t readUint16(const uint8_t* buffer, size_t offset) {
     return static_cast<uint16_t>(
         buffer[offset] |
         (static_cast<uint16_t>(buffer[offset + 1]) << 8)
@@ -64,10 +55,7 @@ uint16_t readUint16(
 }
 
 // Read a 32-bit little-endian integer.
-uint32_t readUint32(
-    const uint8_t* buffer,
-    size_t offset
-) {
+uint32_t readUint32(const uint8_t* buffer, size_t offset) {
     uint32_t value = 0;
 
     for (int i = 0; i < 4; i++) {
@@ -79,10 +67,7 @@ uint32_t readUint32(
 }
 
 // Read a 64-bit little-endian integer.
-uint64_t readUint64(
-    const uint8_t* buffer,
-    size_t offset
-) {
+uint64_t readUint64(const uint8_t* buffer, size_t offset) {
     uint64_t value = 0;
 
     for (int i = 0; i < 8; i++) {
@@ -108,10 +93,7 @@ void setError(std::string* error, const std::string& message) {
 } // namespace
 
 // CRC32 detects accidental corruption in WAL records.
-uint32_t calculateWalChecksum(
-    const uint8_t* data,
-    size_t size
-) {
+uint32_t calculateWalChecksum(const uint8_t* data, size_t size) {
     uint32_t crc = 0xFFFFFFFFu;
 
     for (size_t i = 0; i < size; i++) {
@@ -138,9 +120,7 @@ uint32_t calculateWalChecksum(
 }
 
 // Convert a WAL record into a portable byte sequence.
-std::vector<uint8_t> serializeWalRecord(
-    const WalRecord& record
-) {
+std::vector<uint8_t> serializeWalRecord(const WalRecord& record) {
     if (record.payload.size() > WAL_MAX_PAYLOAD_SIZE) {
         throw std::length_error(
             "WAL record payload exceeds maximum permitted size"
@@ -150,18 +130,14 @@ std::vector<uint8_t> serializeWalRecord(
     uint16_t type = static_cast<uint16_t>(record.type);
 
     if (!isValidRecordType(type)) {
-        throw std::invalid_argument(
-            "Invalid WAL record type"
-        );
+        throw std::invalid_argument("Invalid WAL record type");
     }
 
     size_t totalSize =
         WAL_RECORD_HEADER_SIZE + record.payload.size();
 
     if (totalSize > std::numeric_limits<uint32_t>::max()) {
-        throw std::length_error(
-            "WAL record is too large"
-        );
+        throw std::length_error("WAL record is too large");
     }
 
     std::vector<uint8_t> buffer(totalSize, 0);
@@ -170,11 +146,7 @@ std::vector<uint8_t> serializeWalRecord(
     writeUint32(buffer.data(), MAGIC_OFFSET, WAL_RECORD_MAGIC);
 
     // Write the format version.
-    writeUint16(
-        buffer.data(),
-        VERSION_OFFSET,
-        WAL_FORMAT_VERSION
-    );
+    writeUint16(buffer.data(), VERSION_OFFSET, WAL_FORMAT_VERSION);
 
     // Write the operation type.
     writeUint16(buffer.data(), TYPE_OFFSET, type);
@@ -188,24 +160,9 @@ std::vector<uint8_t> serializeWalRecord(
 
     // Write transaction and page metadata.
     writeUint64(buffer.data(), LSN_OFFSET, record.lsn);
-
-    writeUint64(
-        buffer.data(),
-        TRANSACTION_ID_OFFSET,
-        record.transactionId
-    );
-
-    writeUint32(
-        buffer.data(),
-        PAGE_ID_OFFSET,
-        record.pageId
-    );
-
-    writeUint64(
-        buffer.data(),
-        PREVIOUS_LSN_OFFSET,
-        record.previousLsn
-    );
+    writeUint64(buffer.data(), TRANSACTION_ID_OFFSET, record.transactionId);
+    writeUint32(buffer.data(), PAGE_ID_OFFSET, record.pageId);
+    writeUint64(buffer.data(), PREVIOUS_LSN_OFFSET, record.previousLsn);
 
     // Copy the operation-specific payload.
     if (!record.payload.empty()) {
@@ -222,11 +179,7 @@ std::vector<uint8_t> serializeWalRecord(
         buffer.size()
     );
 
-    writeUint32(
-        buffer.data(),
-        CHECKSUM_OFFSET,
-        checksum
-    );
+    writeUint32(buffer.data(), CHECKSUM_OFFSET, checksum);
 
     return buffer;
 }
@@ -291,10 +244,7 @@ bool deserializeWalRecord(
     // Verify the checksum before trusting record contents.
     uint32_t storedChecksum = readUint32(data, CHECKSUM_OFFSET);
 
-    uint32_t calculatedChecksum = calculateWalChecksum(
-        data,
-        size
-    );
+    uint32_t calculatedChecksum = calculateWalChecksum(data, size);
 
     if (storedChecksum != calculatedChecksum) {
         setError(error, "WAL record checksum mismatch");
@@ -306,23 +256,12 @@ bool deserializeWalRecord(
     WalRecord decoded;
 
     decoded.type = static_cast<WalRecordType>(type);
-
     decoded.lsn = readUint64(data, LSN_OFFSET);
-
-    decoded.transactionId = readUint64(
-        data,
-        TRANSACTION_ID_OFFSET
-    );
-
+    decoded.transactionId = readUint64(data, TRANSACTION_ID_OFFSET);
     decoded.pageId = readUint32(data, PAGE_ID_OFFSET);
+    decoded.previousLsn = readUint64(data, PREVIOUS_LSN_OFFSET);
 
-    decoded.previousLsn = readUint64(
-        data,
-        PREVIOUS_LSN_OFFSET
-    );
-
-    size_t payloadSize =
-        totalLength - WAL_RECORD_HEADER_SIZE;
+    size_t payloadSize = totalLength - WAL_RECORD_HEADER_SIZE;
 
     decoded.payload.assign(
         data + WAL_RECORD_HEADER_SIZE,
@@ -330,6 +269,65 @@ bool deserializeWalRecord(
     );
 
     record = std::move(decoded);
+
+    if (error != nullptr) {
+        error->clear();
+    }
+
+    return true;
+}
+
+// Serialize the before-image followed by the after-image.
+std::vector<uint8_t> serializePageUpdatePayload(
+    const WalPageUpdatePayload& payload
+) {
+    std::vector<uint8_t> result(WAL_PAGE_UPDATE_PAYLOAD_SIZE);
+
+    std::copy(
+        payload.beforeImage.begin(),
+        payload.beforeImage.end(),
+        result.begin()
+    );
+
+    std::copy(
+        payload.afterImage.begin(),
+        payload.afterImage.end(),
+        result.begin() + WAL_PAGE_IMAGE_SIZE
+    );
+
+    return result;
+}
+
+// Decode exactly two page images without partially modifying the result.
+bool deserializePageUpdatePayload(
+    const std::vector<uint8_t>& payload,
+    WalPageUpdatePayload& result,
+    std::string* error
+) {
+    if (payload.size() != WAL_PAGE_UPDATE_PAYLOAD_SIZE) {
+        setError(
+            error,
+            "Page update payload must contain exactly two page images"
+        );
+        return false;
+    }
+
+    // Decode into a temporary object for failure safety.
+    WalPageUpdatePayload decoded;
+
+    std::copy_n(
+        payload.begin(),
+        WAL_PAGE_IMAGE_SIZE,
+        decoded.beforeImage.begin()
+    );
+
+    std::copy_n(
+        payload.begin() + WAL_PAGE_IMAGE_SIZE,
+        WAL_PAGE_IMAGE_SIZE,
+        decoded.afterImage.begin()
+    );
+
+    result = decoded;
 
     if (error != nullptr) {
         error->clear();

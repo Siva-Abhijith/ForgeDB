@@ -1,26 +1,26 @@
 
 #include "buffer_pool_manager.h"
+#include "wal_manager.h"
 
-// Create a buffer pool with the requested number of frames.
+// Create a buffer pool with an optional WAL manager.
 BufferPoolManager::BufferPoolManager(
     size_t poolSize,
-    DiskManager& diskManager
+    DiskManager& diskManager,
+    WalManager* walManager
 )
     : poolSize(poolSize),
       diskManager(diskManager),
+      walManager(walManager),
       frames(poolSize) {
 }
 
 // Fetch a page and pin it so the buffer pool cannot evict it.
 PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
-
-    // Reuse an existing cached page.
     auto cached = pageTable.find(pageId);
 
     if (cached != pageTable.end()) {
         BufferFrame& frame = frames[cached->second];
 
-        // Prevent the pin counter from wrapping around.
         if (frame.pinCount == numeric_limits<uint32_t>::max()) {
             throw runtime_error("Page pin count overflow");
         }
@@ -29,14 +29,13 @@ PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
         return &frame.data;
     }
 
-    // Read the requested page before changing the current cache.
-    // This protects existing cached pages if the disk read fails.
+    // Read before changing the existing cache.
     PageBuffer loadedData{};
     diskManager.readPage(pageId, loadedData.data());
 
-    // Find an unused frame first.
     size_t frameIndex = poolSize;
 
+    // Prefer an unused frame.
     for (size_t i = 0; i < poolSize; i++) {
         if (!frames[i].isValid) {
             frameIndex = i;
@@ -44,21 +43,19 @@ PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
         }
     }
 
-    // If no unused frame exists, find the oldest unpinned page.
     auto victimPosition = fifoOrder.end();
 
+    // Otherwise find the oldest unpinned frame.
     if (frameIndex == poolSize) {
         for (auto it = fifoOrder.begin(); it != fifoOrder.end(); ++it) {
             auto entry = pageTable.find(*it);
 
-            // Ignore stale queue entries defensively.
             if (entry == pageTable.end()) {
                 continue;
             }
 
             BufferFrame& candidate = frames[entry->second];
 
-            // Pinned pages are not eligible for eviction.
             if (candidate.pinCount == 0) {
                 victimPosition = it;
                 frameIndex = entry->second;
@@ -66,42 +63,32 @@ PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
             }
         }
 
-        // Every frame is currently pinned.
         if (frameIndex == poolSize) {
             return nullptr;
         }
     }
 
-    // Save a dirty victim before replacing it.
-    if (frames[frameIndex].isValid &&
-        frames[frameIndex].isDirty) {
+    BufferFrame& victim = frames[frameIndex];
 
-        diskManager.writePage(
-            frames[frameIndex].pageId,
-            frames[frameIndex].data.data()
-        );
+    if (victim.isValid && victim.isDirty) {
+        if (!writeFrame(victim)) {
+            return nullptr;
+        }
     }
 
-    // Remove the victim only after its write succeeds.
-    if (frames[frameIndex].isValid) {
-        uint32_t victimPageId = frames[frameIndex].pageId;
-
-        pageTable.erase(victimPageId);
-
-        // Remove the selected FIFO entry.
+    if (victim.isValid) {
+        pageTable.erase(victim.pageId);
         fifoOrder.erase(victimPosition);
     }
 
-    // Install the newly loaded page in the available frame.
     BufferFrame& frame = frames[frameIndex];
 
     frame.data = loadedData;
     frame.pageId = pageId;
     frame.isValid = true;
     frame.isDirty = false;
-
-    // fetchPage returns a pinned page.
     frame.pinCount = 1;
+    frame.pageLsn = 0;
 
     pageTable[pageId] = frameIndex;
     fifoOrder.push_back(pageId);
@@ -111,17 +98,14 @@ PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
 
 // Release one pin held by the caller.
 bool BufferPoolManager::unpinPage(uint32_t pageId) {
-
     auto it = pageTable.find(pageId);
 
-    // The page is not currently cached.
     if (it == pageTable.end()) {
         return false;
     }
 
     BufferFrame& frame = frames[it->second];
 
-    // Prevent pin count underflow.
     if (frame.pinCount == 0) {
         return false;
     }
@@ -132,7 +116,6 @@ bool BufferPoolManager::unpinPage(uint32_t pageId) {
 
 // Mark a cached page as modified.
 bool BufferPoolManager::markDirty(uint32_t pageId) {
-
     auto it = pageTable.find(pageId);
 
     if (it == pageTable.end()) {
@@ -143,9 +126,8 @@ bool BufferPoolManager::markDirty(uint32_t pageId) {
     return true;
 }
 
-// Write one dirty cached page to disk.
-bool BufferPoolManager::flushPage(uint32_t pageId) {
-
+// Associate the latest WAL record LSN with a cached page.
+bool BufferPoolManager::setPageLsn(uint32_t pageId, uint64_t lsn) {
     auto it = pageTable.find(pageId);
 
     if (it == pageTable.end()) {
@@ -154,39 +136,94 @@ bool BufferPoolManager::flushPage(uint32_t pageId) {
 
     BufferFrame& frame = frames[it->second];
 
+    if (lsn < frame.pageLsn) {
+        return false;
+    }
+
+    frame.pageLsn = lsn;
+    return true;
+}
+
+// Apply a complete after-image to a pinned page.
+// Validation happens before modifying any page bytes.
+bool BufferPoolManager::applyPageUpdate(
+    uint32_t pageId,
+    const PageBuffer& afterImage,
+    uint64_t lsn
+) {
+    auto it = pageTable.find(pageId);
+
+    if (it == pageTable.end()) {
+        return false;
+    }
+
+    BufferFrame& frame = frames[it->second];
+
+    // Updating an unpinned page could race with eviction.
+    if (frame.pinCount == 0) {
+        return false;
+    }
+
+    // Every page update must have a newer WAL position.
+    if (lsn == 0 || lsn <= frame.pageLsn) {
+        return false;
+    }
+
+    // All validation succeeded. Apply the update.
+    frame.data = afterImage;
+    frame.pageLsn = lsn;
+    frame.isDirty = true;
+
+    return true;
+}
+
+// Write a dirty frame while enforcing WAL-before-data ordering.
+bool BufferPoolManager::writeFrame(BufferFrame& frame) {
+    if (!frame.isValid) {
+        return false;
+    }
+
     if (!frame.isDirty) {
         return true;
     }
 
-    // Clear the dirty flag only after the write succeeds.
-    diskManager.writePage(pageId, frame.data.data());
+    if (walManager != nullptr && frame.pageLsn > 0) {
+        walManager->flushThrough(frame.pageLsn);
+    }
+
+    diskManager.writePage(
+        frame.pageId,
+        frame.data.data()
+    );
 
     frame.isDirty = false;
     return true;
 }
 
+// Write one dirty cached page to disk.
+bool BufferPoolManager::flushPage(uint32_t pageId) {
+    auto it = pageTable.find(pageId);
+
+    if (it == pageTable.end()) {
+        return false;
+    }
+
+    return writeFrame(frames[it->second]);
+}
+
 // Write every dirty page to disk.
 void BufferPoolManager::flushAll() {
-
     for (BufferFrame& frame : frames) {
-
-        if (!frame.isValid || !frame.isDirty) {
-            continue;
+        if (frame.isValid && frame.isDirty) {
+            writeFrame(frame);
         }
-
-        // If a write fails, the current page remains dirty.
-        diskManager.writePage(frame.pageId, frame.data.data());
-
-        frame.isDirty = false;
     }
 }
 
-// Return the configured number of frames.
 size_t BufferPoolManager::getPoolSize() const {
     return poolSize;
 }
 
-// Return the number of occupied frames.
 size_t BufferPoolManager::getUsedFrameCount() const {
     size_t count = 0;
 

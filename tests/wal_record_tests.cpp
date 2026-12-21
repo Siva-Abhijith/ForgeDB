@@ -249,6 +249,157 @@ void testFailedDecodePreservesExistingRecord() {
     );
 }
 
+// Verify that serialization produces exactly two page images.
+void testPageUpdatePayloadSize() {
+    WalPageUpdatePayload payload;
+
+    std::vector<uint8_t> bytes =
+        serializePageUpdatePayload(payload);
+
+    check(
+        bytes.size() == WAL_PAGE_IMAGE_SIZE * 2,
+        "Page update payload must contain exactly 8192 bytes"
+    );
+}
+
+// Verify that the before-image is stored first.
+void testBeforeImageSerialization() {
+    WalPageUpdatePayload payload;
+
+    for (size_t i = 0; i < WAL_PAGE_IMAGE_SIZE; i++) {
+        payload.beforeImage[i] = static_cast<uint8_t>(i % 256);
+    }
+
+    std::vector<uint8_t> bytes =
+        serializePageUpdatePayload(payload);
+
+    for (size_t i = 0; i < WAL_PAGE_IMAGE_SIZE; i++) {
+        check(
+            bytes[i] == payload.beforeImage[i],
+            "Before-image serialization mismatch"
+        );
+    }
+}
+
+// Verify that the after-image follows the before-image.
+void testAfterImageSerialization() {
+    WalPageUpdatePayload payload;
+
+    for (size_t i = 0; i < WAL_PAGE_IMAGE_SIZE; i++) {
+        payload.afterImage[i] =
+            static_cast<uint8_t>((i + 73) % 256);
+    }
+
+    std::vector<uint8_t> bytes =
+        serializePageUpdatePayload(payload);
+
+    for (size_t i = 0; i < WAL_PAGE_IMAGE_SIZE; i++) {
+        check(
+            bytes[WAL_PAGE_IMAGE_SIZE + i] ==
+                payload.afterImage[i],
+            "After-image serialization mismatch"
+        );
+    }
+}
+
+// Verify that both images survive a complete encode/decode cycle.
+void testPageUpdatePayloadRoundTrip() {
+    WalPageUpdatePayload original;
+
+    for (size_t i = 0; i < WAL_PAGE_IMAGE_SIZE; i++) {
+        original.beforeImage[i] =
+            static_cast<uint8_t>((i * 3) % 256);
+
+        original.afterImage[i] =
+            static_cast<uint8_t>((i * 7 + 11) % 256);
+    }
+
+    std::vector<uint8_t> bytes =
+        serializePageUpdatePayload(original);
+
+    WalPageUpdatePayload decoded;
+    std::string error;
+
+    check(
+        deserializePageUpdatePayload(bytes, decoded, &error),
+        "Page update payload could not be decoded: " + error
+    );
+
+    check(
+        decoded.beforeImage == original.beforeImage,
+        "Decoded before-image mismatch"
+    );
+
+    check(
+        decoded.afterImage == original.afterImage,
+        "Decoded after-image mismatch"
+    );
+}
+
+// Reject payloads that contain only one page image.
+void testInvalidPageUpdatePayloadSize() {
+    std::vector<uint8_t> bytes(WAL_PAGE_IMAGE_SIZE, 1);
+
+    WalPageUpdatePayload decoded;
+    std::string error;
+
+    check(
+        !deserializePageUpdatePayload(bytes, decoded, &error),
+        "Payload containing only one page image was accepted"
+    );
+
+    check(
+        error == "Page update payload must contain exactly two page images",
+        "Unexpected invalid payload error"
+    );
+}
+
+// Reject payloads with extra bytes.
+void testOversizedPageUpdatePayload() {
+    std::vector<uint8_t> bytes(
+        WAL_PAGE_IMAGE_SIZE * 2 + 1,
+        1
+    );
+
+    WalPageUpdatePayload decoded;
+
+    check(
+        !deserializePageUpdatePayload(bytes, decoded),
+        "Oversized page update payload was accepted"
+    );
+}
+
+// Failed decoding must not partially modify the caller's object.
+void testFailedPageUpdateDecodePreservesExistingPayload() {
+    WalPageUpdatePayload existing;
+
+    existing.beforeImage.fill(10);
+    existing.afterImage.fill(20);
+
+    WalPageUpdatePayload expected = existing;
+
+    std::vector<uint8_t> invalidPayload(
+        WAL_PAGE_IMAGE_SIZE,
+        99
+    );
+
+    std::string error;
+
+    bool decoded = deserializePageUpdatePayload(
+        invalidPayload,
+        existing,
+        &error
+    );
+
+    check(!decoded, "Invalid page update payload was accepted");
+
+    check(
+        existing.beforeImage == expected.beforeImage &&
+        existing.afterImage == expected.afterImage,
+        "Failed decoding modified the existing page images"
+    );
+}
+
 } // namespace
 
 int main() {
@@ -264,6 +415,23 @@ int main() {
     runTest(
         "Failed decode preserves existing record",
         testFailedDecodePreservesExistingRecord
+    );
+
+    runTest("Page update payload size", testPageUpdatePayloadSize);
+    runTest("Before-image serialization", testBeforeImageSerialization);
+    runTest("After-image serialization", testAfterImageSerialization);
+    runTest("Page update payload round trip", testPageUpdatePayloadRoundTrip);
+    runTest(
+        "Invalid page update payload size",
+        testInvalidPageUpdatePayloadSize
+    );
+    runTest(
+        "Oversized page update payload",
+        testOversizedPageUpdatePayload
+    );
+    runTest(
+        "Failed page update decode preserves existing payload",
+        testFailedPageUpdateDecodePreservesExistingPayload
     );
 
     std::cout << "\n-----------------------------\n";

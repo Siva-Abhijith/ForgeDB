@@ -1,40 +1,45 @@
 
 #pragma once
+
 #include <bits/stdc++.h>
 #include "page.h"
 #include "disk_manager.h"
 
 using namespace std;
 
-// One memory frame stores one database page.
+class WalManager;
+
 struct BufferFrame {
     PageBuffer data{};
     uint32_t pageId = 0;
     bool isValid = false;
     bool isDirty = false;
-
-    // Number of active users currently holding this page.
     uint32_t pinCount = 0;
+    uint64_t pageLsn = 0;
 };
 
 class BufferPoolManager {
 public:
-    BufferPoolManager(size_t poolSize, DiskManager& diskManager);
+    BufferPoolManager(
+        size_t poolSize,
+        DiskManager& diskManager,
+        WalManager* walManager = nullptr
+    );
 
-    // Load a page or reuse its cached frame.
-    // Returns nullptr if every frame is pinned.
     PageBuffer* fetchPage(uint32_t pageId);
-
-    // Release one pin acquired through fetchPage().
     bool unpinPage(uint32_t pageId);
-
-    // Mark a cached page as modified.
     bool markDirty(uint32_t pageId);
+    bool setPageLsn(uint32_t pageId, uint64_t lsn);
 
-    // Write one cached page to disk.
+    // Apply a complete page image to a currently pinned page.
+    // The page is changed only if all validation succeeds.
+    bool applyPageUpdate(
+        uint32_t pageId,
+        const PageBuffer& afterImage,
+        uint64_t lsn
+    );
+
     bool flushPage(uint32_t pageId);
-
-    // Write every dirty cached page to disk.
     void flushAll();
 
     size_t getPoolSize() const;
@@ -43,10 +48,11 @@ public:
 private:
     size_t poolSize;
     DiskManager& diskManager;
+    WalManager* walManager;
 
     vector<BufferFrame> frames;
     unordered_map<uint32_t, size_t> pageTable;
-
-    // Pages remain in the order they entered the buffer pool.
     deque<uint32_t> fifoOrder;
+
+    bool writeFrame(BufferFrame& frame);
 };
