@@ -15,3 +15,7 @@ next_id.txt
 # Temporary and editor files
 *.tmp
 .vscode/
+
+# Python generated files
+__pycache__/
+*.py[cod]
