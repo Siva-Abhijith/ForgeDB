@@ -98,6 +98,19 @@ add_test(
     COMMAND database_file_header_tests
 )
 
+# Tests for WAL record serialization and validation.
+add_executable(wal_record_tests
+    tests/wal_record_tests.cpp
+    src/storage/wal_record.cpp
+)
+
+target_include_directories(wal_record_tests PRIVATE src)
+
+add_test(
+    NAME wal_record_tests
+    COMMAND wal_record_tests
+)
+
 target_include_directories(index_page_tests PRIVATE src)
 add_test(NAME index_page_tests COMMAND index_page_tests)
 
