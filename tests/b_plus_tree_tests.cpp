@@ -473,6 +473,118 @@ void testRepeatedRestarts()
     }
 }
 
+void testTransactionalBPlusTree()
+{
+    const string testFile = "b_plus_tree_transaction_test.db";
+    const string walFile = testFile + ".wal";
+    const uint32_t INDEX_ID = 1;
+
+    uint32_t metadataPageId = INVALID_PAGE_ID;
+
+    remove(testFile.c_str());
+    remove(walFile.c_str());
+
+    try
+    {
+        {
+            DiskManager disk(testFile);
+            PageAllocator allocator(disk);
+            WalManager wal(walFile);
+            BufferPoolManager pool(128, disk, &wal);
+            TransactionManager transactions(wal);
+
+            BPlusTree<int64_t, uint64_t> tree(
+                allocator,
+                pool,
+                transactions,
+                INDEX_ID
+            );
+
+            metadataPageId = tree.getMetadataPageId();
+
+            check(
+                tree.insert(100, 1000),
+                "Transactional insert failed"
+            );
+
+            check(
+                transactions.getActiveTransactionCount() == 0,
+                "Insert transaction was not closed"
+            );
+
+            uint64_t result = 0;
+
+            check(
+                tree.search(100, result) && result == 1000,
+                "Committed transactional insert was not searchable"
+            );
+
+            check(
+                tree.erase(100),
+                "Transactional delete failed"
+            );
+
+            check(
+                transactions.getActiveTransactionCount() == 0,
+                "Delete transaction was not closed"
+            );
+
+            check(
+                !tree.search(100, result),
+                "Committed transactional delete did not remove key"
+            );
+
+            check(
+                tree.insert(200, 2000),
+                "Second transactional insert failed"
+            );
+
+            tree.flush();
+        }
+
+        {
+            DiskManager disk(testFile);
+            PageAllocator allocator(disk);
+            WalManager wal(walFile);
+            BufferPoolManager pool(128, disk, &wal);
+            TransactionManager transactions(wal);
+
+            BPlusTree<int64_t, uint64_t> tree(
+                allocator,
+                pool,
+                transactions,
+                INDEX_ID,
+                metadataPageId
+            );
+
+            uint64_t result = 0;
+
+            check(
+                !tree.search(100, result),
+                "Deleted key returned after reopening"
+            );
+
+            check(
+                tree.search(200, result) && result == 2000,
+                "Committed key missing after reopening"
+            );
+
+            tree.flush();
+        }
+
+        remove(testFile.c_str());
+        remove(walFile.c_str());
+
+        cout << "[PASS] Transactional B+ tree insert, delete, and reopen\n";
+    }
+    catch (...)
+    {
+        remove(testFile.c_str());
+        remove(walFile.c_str());
+        throw;
+    }
+}
+
 int main()
 {
     const string testFile = "persistent_b_plus_tree_test.db";
@@ -912,7 +1024,11 @@ int main()
             ScopedTimer timer("Repeated restart test");
             testRepeatedRestarts();
         }
-
+        
+        {
+            ScopedTimer timer("Transactional B+ tree test");
+            testTransactionalBPlusTree();
+        }
         remove(testFile.c_str());
 
         cout << "\nAll persistent B+ tree tests passed.\n";
