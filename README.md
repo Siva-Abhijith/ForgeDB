@@ -123,3 +123,10 @@ correctness for every workload or crash timing.
 ForgeDB is intended to make database internals easier to inspect and
 experiment with. The implementation favors explicit components and readable
 code over production-scale performance or feature breadth.
+
+## License
+
+ForgeDB is intended for educational and research purposes.
+
+The source code is licensed under the MIT License. See the
+[LICENSE](LICENSE) file for details.
