@@ -553,6 +553,143 @@ void testAbortRestoresPageAndWritesClr() {
         "Transaction state should be ABORTED"
     );
 }
+// A second transaction must not update a page locked by another transaction.
+void testPageLockRejectsSecondTransaction() {
+    WalManager wal(TEST_WAL);
+    MockDiskManager disk;
+    BufferPoolManager bufferPool(2, disk, &wal);
+    TransactionManager manager(wal);
+
+    auto first = manager.beginTransaction();
+    auto second = manager.beginTransaction();
+
+    PageBuffer firstImage{};
+    firstImage.fill('A');
+
+    manager.updatePage(
+        first->getTransactionId(),
+        bufferPool,
+        0,
+        firstImage
+    );
+
+    PageBuffer secondImage{};
+    secondImage.fill('B');
+
+    bool rejected = false;
+
+    try {
+        manager.updatePage(
+            second->getTransactionId(),
+            bufferPool,
+            0,
+            secondImage
+        );
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+
+    check(
+        rejected,
+        "Second transaction updated a page locked by the first"
+    );
+
+    // Finish both transactions.
+    manager.commitTransaction(first->getTransactionId());
+    manager.abortTransaction(second->getTransactionId());
+}
+
+// Committing a transaction must release its page locks.
+void testCommitReleasesPageLock() {
+    WalManager wal(TEST_WAL);
+    MockDiskManager disk;
+    BufferPoolManager bufferPool(2, disk, &wal);
+    TransactionManager manager(wal);
+
+    auto first = manager.beginTransaction();
+    auto second = manager.beginTransaction();
+
+    PageBuffer firstImage{};
+    firstImage.fill('A');
+
+    manager.updatePage(
+        first->getTransactionId(),
+        bufferPool,
+        0,
+        firstImage
+    );
+
+    manager.commitTransaction(first->getTransactionId());
+
+    PageBuffer secondImage{};
+    secondImage.fill('B');
+
+    bool updateSucceeded = true;
+
+    try {
+        manager.updatePage(
+            second->getTransactionId(),
+            bufferPool,
+            0,
+            secondImage
+        );
+    } catch (...) {
+        updateSucceeded = false;
+    }
+
+    check(
+        updateSucceeded,
+        "Page lock was not released after commit"
+    );
+
+    manager.commitTransaction(second->getTransactionId());
+}
+
+// Aborting a transaction must release its page locks.
+void testAbortReleasesPageLock() {
+    WalManager wal(TEST_WAL);
+    MockDiskManager disk;
+    BufferPoolManager bufferPool(2, disk, &wal);
+    TransactionManager manager(wal);
+
+    auto first = manager.beginTransaction();
+    auto second = manager.beginTransaction();
+
+    PageBuffer firstImage{};
+    firstImage.fill('A');
+
+    manager.updatePage(
+        first->getTransactionId(),
+        bufferPool,
+        0,
+        firstImage
+    );
+
+    manager.abortTransaction(first->getTransactionId());
+
+    PageBuffer secondImage{};
+    secondImage.fill('B');
+
+    bool updateSucceeded = true;
+
+    try {
+        manager.updatePage(
+            second->getTransactionId(),
+            bufferPool,
+            0,
+            secondImage
+        );
+    } catch (...) {
+        updateSucceeded = false;
+    }
+
+    check(
+        updateSucceeded,
+        "Page lock was not released after abort"
+    );
+
+    manager.commitTransaction(second->getTransactionId());
+}
 
 } // namespace
 
@@ -576,6 +713,20 @@ int main() {
     runTest(
         "Abort restores page and writes CLRs",
         testAbortRestoresPageAndWritesClr
+    );
+    runTest(
+        "Page lock rejects second transaction",
+        testPageLockRejectsSecondTransaction
+    );
+    
+    runTest(
+        "Commit releases page lock",
+        testCommitReleasesPageLock
+    );
+    
+    runTest(
+        "Abort releases page lock",
+        testAbortReleasesPageLock
     );
     std::cout << "\n-----------------------------\n";
     std::cout << "Passed: " << passed << '\n';

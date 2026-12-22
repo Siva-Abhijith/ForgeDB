@@ -112,6 +112,15 @@ void TransactionManager::initializeNextTransactionId() {
 
     nextTransactionId = highestTransactionId + 1;
 }
+void TransactionManager::releasePageLocks(uint64_t transactionId) {
+    for (auto it = pageLocks.begin(); it != pageLocks.end();) {
+        if (it->second == transactionId) {
+            it = pageLocks.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 std::shared_ptr<Transaction>
 TransactionManager::beginTransaction() {
@@ -174,17 +183,6 @@ uint64_t TransactionManager::updatePage(
         );
     }
 
-    // Fetch and pin the page before reading its current contents.
-    PageBuffer* currentPage = bufferPool.fetchPage(pageId);
-
-    if (currentPage == nullptr) {
-        throw std::runtime_error(
-            "Could not fetch page: buffer pool has no available frame"
-        );
-    }
-
-    PagePinGuard pinGuard(bufferPool, pageId);
-
     auto poolIt = transactionBufferPools.find(transactionId);
 
     if (poolIt != transactionBufferPools.end() &&
@@ -193,6 +191,38 @@ uint64_t TransactionManager::updatePage(
             "A transaction cannot update pages through multiple buffer pools"
         );
     }
+
+    // Check whether another transaction already owns this page.
+    auto lockIt = pageLocks.find(pageId);
+
+    if (lockIt != pageLocks.end() &&
+        lockIt->second != transactionId) {
+        throw std::runtime_error(
+            "Page is locked by another active transaction"
+        );
+    }
+
+    // Acquire the page lock if this transaction does not already own it.
+    bool acquiredNewLock = (lockIt == pageLocks.end());
+
+    if (acquiredNewLock) {
+        pageLocks.emplace(pageId, transactionId);
+    }
+
+    // Fetch and pin the page before reading its current contents.
+    PageBuffer* currentPage = bufferPool.fetchPage(pageId);
+
+    if (currentPage == nullptr) {
+        if (acquiredNewLock) {
+            pageLocks.erase(pageId);
+        }
+
+        throw std::runtime_error(
+            "Could not fetch page: buffer pool has no available frame"
+        );
+    }
+
+    PagePinGuard pinGuard(bufferPool, pageId);
 
     transactionBufferPools[transactionId] = &bufferPool;
 
@@ -264,6 +294,7 @@ void TransactionManager::commitTransaction(
 
     activeTransactions.erase(iterator);
     transactionBufferPools.erase(transactionId);
+    releasePageLocks(transactionId);
 }
 
 void TransactionManager::abortTransaction(
@@ -432,6 +463,7 @@ void TransactionManager::abortTransaction(
 
     activeTransactions.erase(iterator);
     transactionBufferPools.erase(transactionId);
+    releasePageLocks(transactionId);
 }
 
 std::shared_ptr<Transaction>
