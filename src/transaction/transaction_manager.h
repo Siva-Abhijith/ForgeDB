@@ -1,4 +1,3 @@
-
 #pragma once
 
 #include <cstdint>
@@ -46,6 +45,9 @@ private:
         uint64_t,
         std::shared_ptr<Transaction>
     > activeTransactions;
+
+    // Non-owning: the buffer pool must outlive every transaction that updates it.
+    std::unordered_map<uint64_t, BufferPoolManager*> transactionBufferPools;
 
     void initializeNextTransactionId();
 };

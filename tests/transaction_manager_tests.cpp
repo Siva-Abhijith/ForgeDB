@@ -471,6 +471,89 @@ void testMultiplePageUpdates() {
     );
 }
 
+void testAbortRestoresPageAndWritesClr() {
+    WalManager wal(TEST_WAL);
+    MockDiskManager disk;
+    BufferPoolManager bufferPool(2, disk, &wal);
+    TransactionManager manager(wal);
+
+    auto transaction = manager.beginTransaction();
+
+    // First update.
+    PageBuffer firstImage{};
+    firstImage.fill('A');
+
+    manager.updatePage(
+        transaction->getTransactionId(),
+        bufferPool,
+        0,
+        firstImage
+    );
+
+    // Second update to the same page.
+    PageBuffer secondImage{};
+    secondImage.fill('B');
+
+    manager.updatePage(
+        transaction->getTransactionId(),
+        bufferPool,
+        0,
+        secondImage
+    );
+
+    // Abort should undo both updates.
+    manager.abortTransaction(transaction->getTransactionId());
+
+    PageBuffer* restored = bufferPool.fetchPage(0);
+
+    check(restored != nullptr, "Could not fetch page after abort");
+
+    PageBuffer zeroImage{};
+
+    check(
+        *restored == zeroImage,
+        "Abort did not restore the original page image"
+    );
+
+    check(
+        bufferPool.unpinPage(0),
+        "Could not unpin restored page"
+    );
+
+    const std::vector<WalRecord> records = wal.readAll();
+
+    size_t clrCount = 0;
+    bool sawAbort = false;
+
+    for (const WalRecord& record : records) {
+        if (record.type == WalRecordType::CLR) {
+            ++clrCount;
+
+            check(
+                record.payload.size() == sizeof(uint64_t) + PAGE_SIZE,
+                "CLR payload has an unexpected size"
+            );
+        }
+
+        if (record.type == WalRecordType::ABORT) {
+            sawAbort = true;
+
+            check(
+                record.lsn == wal.getDurableLsn(),
+                "ABORT record should be durable"
+            );
+        }
+    }
+
+    check(clrCount == 2, "Expected one CLR for each UPDATE");
+    check(sawAbort, "Expected a durable ABORT record");
+
+    check(
+        transaction->getState() == TransactionState::ABORTED,
+        "Transaction state should be ABORTED"
+    );
+}
+
 } // namespace
 
 int main() {
@@ -490,7 +573,10 @@ int main() {
         testPageUpdateRejectsInactiveTransaction
     );
     runTest("Multiple page updates", testMultiplePageUpdates);
-
+    runTest(
+        "Abort restores page and writes CLRs",
+        testAbortRestoresPageAndWritesClr
+    );
     std::cout << "\n-----------------------------\n";
     std::cout << "Passed: " << passed << '\n';
     std::cout << "Failed: " << failed << '\n';

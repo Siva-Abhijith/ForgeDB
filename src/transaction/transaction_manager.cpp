@@ -1,4 +1,3 @@
-
 #include "transaction_manager.h"
 
 #include "storage/buffer_pool_manager.h"
@@ -7,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 #include <vector>
+#include <array>
 
 namespace {
 
@@ -31,6 +31,57 @@ private:
     uint32_t pageId;
     bool active = true;
 };
+
+// CLR payload: original UPDATE LSN (little-endian uint64) followed by
+// the page image that must be restored. Keeping the original LSN makes
+// undo idempotent when an abort is retried after an interrupted attempt.
+constexpr size_t CLR_ORIGINAL_LSN_SIZE = sizeof(uint64_t);
+constexpr size_t CLR_PAYLOAD_SIZE = CLR_ORIGINAL_LSN_SIZE + PAGE_SIZE;
+
+std::vector<uint8_t> makeClrPayload(
+    uint64_t originalLsn,
+    const std::array<uint8_t, PAGE_SIZE>& pageImage
+) {
+    std::vector<uint8_t> payload(CLR_PAYLOAD_SIZE);
+
+    for (size_t i = 0; i < CLR_ORIGINAL_LSN_SIZE; ++i) {
+        payload[i] = static_cast<uint8_t>(
+            (originalLsn >> (i * 8)) & 0xFF
+        );
+    }
+
+    std::copy(
+        pageImage.begin(),
+        pageImage.end(),
+        payload.begin() + CLR_ORIGINAL_LSN_SIZE
+    );
+
+    return payload;
+}
+
+bool parseClrPayload(
+    const std::vector<uint8_t>& payload,
+    uint64_t& originalLsn,
+    std::array<uint8_t, PAGE_SIZE>& pageImage
+) {
+    if (payload.size() != CLR_PAYLOAD_SIZE) {
+        return false;
+    }
+
+    originalLsn = 0;
+
+    for (size_t i = 0; i < CLR_ORIGINAL_LSN_SIZE; ++i) {
+        originalLsn |= static_cast<uint64_t>(payload[i]) << (i * 8);
+    }
+
+    std::copy(
+        payload.begin() + CLR_ORIGINAL_LSN_SIZE,
+        payload.end(),
+        pageImage.begin()
+    );
+
+    return originalLsn != 0;
+}
 
 } // namespace
 
@@ -134,6 +185,17 @@ uint64_t TransactionManager::updatePage(
 
     PagePinGuard pinGuard(bufferPool, pageId);
 
+    auto poolIt = transactionBufferPools.find(transactionId);
+
+    if (poolIt != transactionBufferPools.end() &&
+        poolIt->second != &bufferPool) {
+        throw std::logic_error(
+            "A transaction cannot update pages through multiple buffer pools"
+        );
+    }
+
+    transactionBufferPools[transactionId] = &bufferPool;
+
     WalPageUpdatePayload payload;
 
     // Capture the before-image.
@@ -201,6 +263,7 @@ void TransactionManager::commitTransaction(
     transaction->commit();
 
     activeTransactions.erase(iterator);
+    transactionBufferPools.erase(transactionId);
 }
 
 void TransactionManager::abortTransaction(
@@ -218,18 +281,157 @@ void TransactionManager::abortTransaction(
 
     std::shared_ptr<Transaction> transaction = iterator->second;
 
-    WalRecord record;
-    record.type = WalRecordType::ABORT;
-    record.transactionId = transactionId;
-    record.previousLsn = transaction->getLastLsn();
+    std::vector<WalRecord> records = walManager.readAll();
 
-    // Persist ABORT before changing transaction state.
-    uint64_t lsn = walManager.appendAndFlush(record);
+    BufferPoolManager* bufferPool = nullptr;
 
-    transaction->setLastLsn(lsn);
+    auto poolIt = transactionBufferPools.find(transactionId);
+
+    if (poolIt != transactionBufferPools.end()) {
+        bufferPool = poolIt->second;
+    }
+
+    // Redo durable CLRs first. This handles a previous abort attempt that
+    // stopped after writing a CLR but before applying its page image.
+    std::unordered_map<uint64_t, bool> compensatedUpdates;
+
+    for (const WalRecord& logRecord : records) {
+        if (logRecord.transactionId != transactionId ||
+            logRecord.type != WalRecordType::CLR) {
+            continue;
+        }
+
+        uint64_t originalLsn = 0;
+        std::array<uint8_t, PAGE_SIZE> image{};
+
+        if (!parseClrPayload(
+                logRecord.payload,
+                originalLsn,
+                image)) {
+            throw std::runtime_error(
+                "Malformed CLR payload in transaction WAL"
+            );
+        }
+
+        compensatedUpdates[originalLsn] = true;
+
+        if (bufferPool == nullptr) {
+            throw std::logic_error(
+                "Cannot finish rollback: transaction buffer pool is unavailable"
+            );
+        }
+
+        PageBuffer restored{};
+
+        for (size_t i = 0; i < PAGE_SIZE; ++i) {
+            restored[i] = static_cast<char>(image[i]);
+        }
+
+        PageBuffer* page = bufferPool->fetchPage(logRecord.pageId);
+
+        if (page == nullptr) {
+            throw std::runtime_error(
+                "Could not fetch page while replaying CLR"
+            );
+        }
+
+        PagePinGuard pinGuard(*bufferPool, logRecord.pageId);
+
+        if (!bufferPool->applyPageUpdate(
+                logRecord.pageId,
+                restored,
+                logRecord.lsn)) {
+            // The CLR may already be reflected in a cached page with a newer LSN.
+            // applyPageUpdate intentionally rejects equal/older LSNs.
+        }
+    }
+
+    // Undo UPDATEs newest-first. Each CLR is flushed before its page image is
+    // applied, preserving WAL-before-data and making an interrupted undo redoable.
+    for (auto logIt = records.rbegin(); logIt != records.rend(); ++logIt) {
+        const WalRecord& update = *logIt;
+
+        if (update.transactionId != transactionId ||
+            update.type != WalRecordType::UPDATE ||
+            compensatedUpdates.count(update.lsn) != 0) {
+            continue;
+        }
+
+        WalPageUpdatePayload updatePayload;
+        std::string decodeError;
+
+        if (!deserializePageUpdatePayload(
+                update.payload,
+                updatePayload,
+                &decodeError)) {
+            throw std::runtime_error(
+                "Cannot abort transaction: invalid UPDATE payload: " +
+                decodeError
+            );
+        }
+
+        if (bufferPool == nullptr) {
+            throw std::logic_error(
+                "Cannot rollback page updates: transaction buffer pool is unavailable"
+            );
+        }
+
+        WalRecord clr;
+        clr.type = WalRecordType::CLR;
+        clr.transactionId = transactionId;
+        clr.pageId = update.pageId;
+        clr.previousLsn = transaction->getLastLsn();
+        clr.payload = makeClrPayload(
+            update.lsn,
+            updatePayload.beforeImage
+        );
+
+        uint64_t clrLsn = walManager.appendAndFlush(clr);
+
+        transaction->setLastLsn(clrLsn);
+
+        PageBuffer restored{};
+
+        for (size_t i = 0; i < PAGE_SIZE; ++i) {
+            restored[i] = static_cast<char>(
+                updatePayload.beforeImage[i]
+            );
+        }
+
+        PageBuffer* page = bufferPool->fetchPage(update.pageId);
+
+        if (page == nullptr) {
+            throw std::runtime_error(
+                "Could not fetch page while applying rollback"
+            );
+        }
+
+        PagePinGuard pinGuard(*bufferPool, update.pageId);
+
+        if (!bufferPool->applyPageUpdate(
+                update.pageId,
+                restored,
+                clrLsn)) {
+            throw std::runtime_error(
+                "Could not apply rollback page image"
+            );
+        }
+
+        compensatedUpdates[update.lsn] = true;
+    }
+
+    WalRecord abortRecord;
+    abortRecord.type = WalRecordType::ABORT;
+    abortRecord.transactionId = transactionId;
+    abortRecord.previousLsn = transaction->getLastLsn();
+
+    uint64_t abortLsn = walManager.appendAndFlush(abortRecord);
+
+    transaction->setLastLsn(abortLsn);
     transaction->abort();
 
     activeTransactions.erase(iterator);
+    transactionBufferPools.erase(transactionId);
 }
 
 std::shared_ptr<Transaction>
@@ -247,5 +449,6 @@ TransactionManager::getTransaction(uint64_t transactionId) const {
 
 size_t TransactionManager::getActiveTransactionCount() const {
     std::lock_guard<std::mutex> lock(mutex);
+
     return activeTransactions.size();
 }
