@@ -85,6 +85,23 @@ int main() {
             );
         }
 
+        // Test UPDATE assignment and primary-key condition.
+        {
+            Statement result = parseSQL(
+                "UPDATE students SET age = 22 WHERE id = 2;"
+            );
+            check(
+                result.type == StatementType::UPDATE &&
+                result.tableName == "students" &&
+                result.assignmentColumnName == "age" &&
+                holds_alternative<int64_t>(result.assignmentValue) &&
+                get<int64_t>(result.assignmentValue) == 22 &&
+                result.hasWhere && result.columnName == "id" &&
+                result.int64Value == 2,
+                "UPDATE parsing failed"
+            );
+        }
+
         cout << "All parser tests passed.\n";
     }
     catch (const exception& error) {

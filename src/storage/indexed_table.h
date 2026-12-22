@@ -222,6 +222,78 @@ public:
         }
     }
 
+    // Replaces a row while preserving its primary key and atomically updating
+    // the row and index through the same WAL transaction.
+    bool update(
+        int64_t primaryKey,
+        const Row& updatedRow,
+        std::string& error
+    ) {
+        int primaryKeyColumn = table.getSchema().getPrimaryKeyIndex();
+        if (primaryKeyColumn < 0 ||
+            static_cast<size_t>(primaryKeyColumn) >= updatedRow.size() ||
+            !std::holds_alternative<int64_t>(
+                updatedRow[static_cast<size_t>(primaryKeyColumn)]) ||
+            std::get<int64_t>(
+                updatedRow[static_cast<size_t>(primaryKeyColumn)]) != primaryKey) {
+            error = "UPDATE cannot change the primary key";
+            return false;
+        }
+
+        uint64_t oldLocation = 0;
+        if (!primaryIndex->search(primaryKey, oldLocation)) {
+            error = "Primary key not found";
+            return false;
+        }
+
+        if (transactionManager == nullptr) {
+            error = "Typed UPDATE requires transaction support";
+            return false;
+        }
+
+        const uint32_t oldPageId = decodeRecordPageId(oldLocation);
+        const uint32_t oldSlotId = decodeRecordSlotId(oldLocation);
+        auto transaction = transactionManager->beginTransaction();
+        const uint64_t transactionId = transaction->getTransactionId();
+
+        try {
+            if (!table.deleteRow(
+                    oldPageId, oldSlotId, error, transactionId)) {
+                throw std::runtime_error(error);
+            }
+
+            uint32_t newPageId = 0;
+            uint32_t newSlotId = 0;
+            if (!table.insertRow(
+                    updatedRow, newPageId, newSlotId, error, transactionId)) {
+                throw std::runtime_error(error);
+            }
+
+            if (!primaryIndex->eraseInTransaction(primaryKey, transactionId)) {
+                throw std::runtime_error("Could not update primary-key index entry");
+            }
+
+            const uint64_t newLocation =
+                encodeRecordLocation(newPageId, newSlotId);
+            if (!primaryIndex->insertInTransaction(
+                    primaryKey, newLocation, transactionId)) {
+                throw std::runtime_error("Could not insert updated index entry");
+            }
+
+            transactionManager->commitTransaction(transactionId);
+            error.clear();
+            return true;
+        } catch (const std::exception& exception) {
+            abortIfActive(transactionId);
+            error = exception.what();
+            return false;
+        } catch (...) {
+            abortIfActive(transactionId);
+            error = "Unknown failure during indexed update";
+            return false;
+        }
+    }
+
     uint32_t getIndexMetadataPageId() const {
         return primaryIndex->getMetadataPageId();
     }

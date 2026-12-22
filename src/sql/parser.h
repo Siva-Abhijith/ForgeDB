@@ -11,7 +11,8 @@ enum class StatementType {
     CREATE_TABLE,
     INSERT,
     SELECT,
-    DELETE
+    DELETE,
+    UPDATE
 };
 
 // Data type declared in a CREATE TABLE statement.
@@ -51,6 +52,10 @@ struct Statement {
     vector<SqlLiteral> values;
 
     bool hasTypedSchema = false;
+
+    // Single-column UPDATE assignment.
+    string assignmentColumnName;
+    SqlLiteral assignmentValue = int64_t{0};
 };
 
 // Converts tokens into structured SQL statements.
@@ -299,6 +304,30 @@ private:
         return statement;
     }
 
+    // Parses UPDATE table SET column = value WHERE primary_key = value.
+    Statement parseUpdate() {
+        consume(TokenType::UPDATE, "Expected UPDATE");
+
+        Statement statement;
+        statement.type = StatementType::UPDATE;
+        statement.tableName = parseTableName();
+
+        consume(TokenType::SET, "Expected SET after table name");
+        statement.assignmentColumnName = parseIdentifier(
+            "Expected column name after SET"
+        );
+        consume(TokenType::EQUAL, "Expected '=' after assignment column");
+        statement.assignmentValue = parseLiteral();
+
+        parseWhere(statement);
+
+        if (!statement.hasWhere) {
+            throw runtime_error("UPDATE requires a WHERE primary-key condition");
+        }
+
+        return statement;
+    }
+
     // Parses DELETE FROM.
     Statement parseDelete() {
         consume(TokenType::DELETE, "Expected DELETE");
@@ -337,6 +366,9 @@ public:
         }
         else if (match(TokenType::DELETE)) {
             statement = parseDelete();
+        }
+        else if (match(TokenType::UPDATE)) {
+            statement = parseUpdate();
         }
         else {
             throw runtime_error("Unsupported SQL statement");

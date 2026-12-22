@@ -234,9 +234,38 @@ private:
             }
 
             if (!statement.hasWhere) {
-                throw runtime_error(
-                    "Typed table full scan is not implemented yet"
-                );
+                unique_ptr<Table> table = database.openTable(statement.tableName);
+                vector<Row> rows;
+                string error;
+
+                if (!table->scanRows(rows, error)) {
+                    throw runtime_error("Could not scan typed table: " + error);
+                }
+
+                if (rows.empty()) {
+                    output << "No records found.\n";
+                    return;
+                }
+
+                for (size_t column = 0; column < info.schema.columns.size(); column++) {
+                    if (column != 0) output << " | ";
+                    output << info.schema.columns[column].name;
+                }
+                output << '\n';
+
+                for (const Row& row : rows) {
+                    for (size_t column = 0; column < row.size(); column++) {
+                        if (column != 0) output << " | ";
+                        if (holds_alternative<int64_t>(row[column])) {
+                            output << get<int64_t>(row[column]);
+                        } else {
+                            output << get<string>(row[column]);
+                        }
+                    }
+                    output << '\n';
+                }
+                output << "Total records: " << rows.size() << '\n';
+                return;
             }
 
             int primaryKeyIndex = info.schema.getPrimaryKeyIndex();
@@ -379,6 +408,66 @@ private:
         }
     }
 
+    // Executes a single-column UPDATE on a typed table.
+    void executeUpdate(const Statement& statement) {
+        if (!isTypedTable(statement.tableName)) {
+            throw runtime_error("UPDATE currently requires a typed table");
+        }
+        if (!statement.hasWhere) {
+            throw runtime_error("UPDATE requires a primary-key WHERE condition");
+        }
+
+        TableInfo info;
+        if (!getTableInfo(statement.tableName, info)) {
+            throw runtime_error("Table metadata not found");
+        }
+
+        const int primaryKeyIndex = info.schema.getPrimaryKeyIndex();
+        if (primaryKeyIndex < 0 ||
+            statement.columnName != info.schema.columns[
+                static_cast<size_t>(primaryKeyIndex)].name) {
+            throw runtime_error("UPDATE WHERE must use the primary-key column");
+        }
+
+        size_t assignmentIndex = info.schema.columns.size();
+        for (size_t i = 0; i < info.schema.columns.size(); i++) {
+            if (info.schema.columns[i].name == statement.assignmentColumnName) {
+                assignmentIndex = i;
+                break;
+            }
+        }
+        if (assignmentIndex == info.schema.columns.size()) {
+            throw runtime_error("Unknown column: " + statement.assignmentColumnName);
+        }
+        if (static_cast<int>(assignmentIndex) == primaryKeyIndex) {
+            throw runtime_error("UPDATE cannot change the primary key");
+        }
+
+        const ColumnType columnType = info.schema.columns[assignmentIndex].type;
+        const bool valueIsInteger = holds_alternative<int64_t>(statement.assignmentValue);
+        if ((columnType == ColumnType::INT64) != valueIsInteger) {
+            throw runtime_error("UPDATE value type does not match column type");
+        }
+
+        unique_ptr<Table> table;
+        auto indexed = openIndexedTable(statement.tableName, table);
+        Row row;
+        string error;
+        if (!indexed->search(statement.int64Value, row, error)) {
+            output << "No matching record found.\n";
+            return;
+        }
+
+        row[assignmentIndex] = statement.assignmentValue;
+        if (!indexed->update(statement.int64Value, row, error)) {
+            throw runtime_error("Update failed: " + error);
+        }
+
+        indexed->flush();
+        database.flushAll();
+        output << "Record updated successfully.\n";
+    }
+
 public:
     // Existing callers continue using standard terminal output.
     explicit Executor(Database& databaseInstance)
@@ -407,6 +496,10 @@ public:
 
             case StatementType::DELETE:
                 executeDelete(statement);
+                break;
+
+            case StatementType::UPDATE:
+                executeUpdate(statement);
                 break;
 
             default:

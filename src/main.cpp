@@ -7,7 +7,7 @@ using namespace std;
 int main() {
     try {
         // Open the database and create its SQL executor.
-        Database database("database_test.db", "catalog_test.fdb");
+        Database database("forgedb.db", "forgedb_catalog.fdb");
         Executor executor(database);
 
         cout << "================================\n";
