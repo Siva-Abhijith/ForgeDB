@@ -1,9 +1,10 @@
-
 #pragma once
 
 #include <bits/stdc++.h>
 
 #include "disk_manager.h"
+#include "wal_manager.h"
+#include "recovery_manager.h"
 #include "buffer_pool_manager.h"
 #include "slotted_page_manager.h"
 #include "catalog.h"
@@ -14,10 +15,13 @@ using namespace std;
 
 class Database {
 private:
-    // Disk manager must outlive components that reference it.
+    // Disk manager must be initialized first.
     DiskManager db;
 
-    // Shared page cache.
+    // WAL must exist before recovery starts.
+    WalManager walManager;
+
+    // Shared page cache. Constructed only after recovery completes.
     BufferPoolManager bufferPool;
 
     // Typed record storage uses the shared buffer pool.
@@ -28,6 +32,17 @@ private:
 
     // Stores table definitions and page ownership.
     Catalog catalog;
+
+    // Run recovery before constructing the buffer pool.
+    static DiskManager& recoverBeforeBufferPool(
+        DiskManager& disk,
+        WalManager& wal
+    ) {
+        RecoveryManager recovery(wal, disk);
+        recovery.recover();
+
+        return disk;
+    }
 
     // Initializes an empty legacy page.
     void initializePage(uint32_t pageId) {
@@ -43,7 +58,12 @@ public:
         size_t bufferPoolSize = 16
     )
         : db(databaseFile),
-          bufferPool(bufferPoolSize, db),
+          walManager(databaseFile + ".wal"),
+          bufferPool(
+            bufferPoolSize,
+            recoverBeforeBufferPool(db, walManager),
+            &walManager
+        ),
           slottedPageManager(bufferPool),
           pageAllocator(db),
           catalog(catalogFile) {
@@ -100,7 +120,9 @@ public:
         uint32_t pageId = pageAllocator.allocatePage();
 
         if (!slottedPageManager.createPage(pageId)) {
-            throw runtime_error("Could not initialize typed table page");
+            throw runtime_error(
+                "Could not initialize typed table page"
+            );
         }
 
         // Store the schema and page ownership in the catalog.
@@ -115,6 +137,11 @@ public:
     // Provides access to the disk manager.
     DiskManager& getDiskManager() {
         return db;
+    }
+
+    // Provides access to the WAL manager.
+    WalManager& getWalManager() {
+        return walManager;
     }
 
     // Provides access to the shared buffer pool.

@@ -17,6 +17,7 @@ set(FORGEDB_STORAGE_SOURCES
     src/storage/buffer_pool_manager.cpp
     src/storage/wal_manager.cpp
     src/storage/wal_record.cpp
+    src/storage/recovery_manager.cpp
 )
 
 # Main ForgeDB application.
@@ -207,3 +208,19 @@ add_executable(transaction_manager_tests
 target_include_directories(transaction_manager_tests PRIVATE src)
 
 add_test(NAME transaction_manager_tests COMMAND transaction_manager_tests)
+
+# Tests crash recovery and WAL replay.
+add_executable(recovery_manager_tests
+    tests/recovery_manager_tests.cpp
+    src/storage/recovery_manager.cpp
+    src/storage/disk_manager.cpp
+    src/storage/wal_manager.cpp
+    src/storage/wal_record.cpp
+)
+
+target_include_directories(recovery_manager_tests PRIVATE src)
+
+add_test(
+    NAME recovery_manager_tests
+    COMMAND recovery_manager_tests
+)
