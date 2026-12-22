@@ -317,6 +317,75 @@ void testInterruptedRollbackCanResume() {
     );
 }
 
+void testInterleavedIncompleteTransactionsAreUndone() {
+    const TestPage original = makePage(0x10);
+    const TestPage firstUpdate = makePage(0x20);
+    const TestPage secondUpdate = makePage(0x30);
+    const TestPage thirdUpdate = makePage(0x40);
+
+    DiskManager disk(TEST_DB);
+    writePage(disk, original);
+
+    WalManager wal(TEST_WAL);
+
+    const uint64_t begin1 = wal.appendAndFlush(
+        makeRecord(WalRecordType::BEGIN, 4)
+    );
+
+    const uint64_t update1 = appendUpdate(
+        wal, 4, begin1, original, firstUpdate
+    );
+
+    const uint64_t begin2 = wal.appendAndFlush(
+        makeRecord(WalRecordType::BEGIN, 5)
+    );
+
+    const uint64_t update2 = appendUpdate(
+        wal, 5, begin2, firstUpdate, secondUpdate
+    );
+
+    const uint64_t update3 = appendUpdate(
+        wal, 4, update1, secondUpdate, thirdUpdate
+    );
+
+    check(
+        begin1 < update1 &&
+        update1 < begin2 &&
+        begin2 < update2 &&
+        update2 < update3,
+        "Test WAL records are not interleaved as expected"
+    );
+
+    // Simulate all uncommitted updates reaching disk.
+    writePage(disk, thirdUpdate);
+
+    RecoveryManager recovery(wal, disk);
+    recovery.recover();
+
+    check(
+        readPage(disk) == original,
+        "Interleaved incomplete transactions did not restore the original page"
+    );
+
+    const std::vector<WalRecord> records = wal.readAll();
+
+    size_t clrCount = 0;
+    size_t abortCount = 0;
+
+    for (const WalRecord& record : records) {
+        if (record.type == WalRecordType::CLR) {
+            ++clrCount;
+        }
+
+        if (record.type == WalRecordType::ABORT) {
+            ++abortCount;
+        }
+    }
+
+    check(clrCount == 3, "Recovery did not compensate all three updates");
+    check(abortCount == 2, "Recovery did not abort both transactions");
+}
+
 } // namespace
 
 int main() {
@@ -333,6 +402,11 @@ int main() {
     runTest(
         "Interrupted rollback can resume",
         testInterruptedRollbackCanResume
+    );
+    
+    runTest(
+        "Interleaved incomplete transactions are undone",
+        testInterleavedIncompleteTransactionsAreUndone
     );
 
     std::cout << "\nPassed: " << passed
