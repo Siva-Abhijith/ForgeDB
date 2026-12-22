@@ -18,6 +18,10 @@ public:
     virtual void writePage(uint32_t pageId, const char* data);
     virtual void readPage(uint32_t pageId, char* data);
 
+    // Extends the database by one zero-filled logical page and returns its ID.
+    // The file-size reservation is durable, but page contents are not written.
+    uint32_t reservePage();
+
     // Returns the number of logical data pages, excluding the file header.
     uint32_t getPageCount() const;
 

@@ -1,4 +1,3 @@
-
 #include "buffer_pool_manager.h"
 #include "wal_manager.h"
 
@@ -29,9 +28,75 @@ PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
         return &frame.data;
     }
 
-    // Read before changing the existing cache.
     PageBuffer loadedData{};
     diskManager.readPage(pageId, loadedData.data());
+
+    size_t frameIndex = poolSize;
+
+    for (size_t i = 0; i < poolSize; i++) {
+        if (!frames[i].isValid) {
+            frameIndex = i;
+            break;
+        }
+    }
+
+    auto victimPosition = fifoOrder.end();
+
+    if (frameIndex == poolSize) {
+        for (auto it = fifoOrder.begin(); it != fifoOrder.end(); ++it) {
+            auto entry = pageTable.find(*it);
+
+            if (entry == pageTable.end()) {
+                continue;
+            }
+
+            BufferFrame& candidate = frames[entry->second];
+
+            if (candidate.pinCount == 0) {
+                victimPosition = it;
+                frameIndex = entry->second;
+                break;
+            }
+        }
+
+        if (frameIndex == poolSize) {
+            return nullptr;
+        }
+    }
+
+    BufferFrame& victim = frames[frameIndex];
+
+    if (victim.isValid && victim.isDirty) {
+        if (!writeFrame(victim)) {
+            return nullptr;
+        }
+    }
+
+    if (victim.isValid) {
+        pageTable.erase(victim.pageId);
+        fifoOrder.erase(victimPosition);
+    }
+
+    BufferFrame& frame = frames[frameIndex];
+
+    frame.data = loadedData;
+    frame.pageId = pageId;
+    frame.isValid = true;
+    frame.isDirty = false;
+    frame.pinCount = 1;
+    frame.pageLsn = 0;
+
+    pageTable[pageId] = frameIndex;
+    fifoOrder.push_back(pageId);
+
+    return &frame.data;
+}
+
+// Create a new zero-filled page without reading it from disk.
+PageBuffer* BufferPoolManager::createPage(uint32_t pageId) {
+    if (pageTable.find(pageId) != pageTable.end()) {
+        return nullptr;
+    }
 
     size_t frameIndex = poolSize;
 
@@ -83,7 +148,7 @@ PageBuffer* BufferPoolManager::fetchPage(uint32_t pageId) {
 
     BufferFrame& frame = frames[frameIndex];
 
-    frame.data = loadedData;
+    frame.data = PageBuffer{};
     frame.pageId = pageId;
     frame.isValid = true;
     frame.isDirty = false;
@@ -145,7 +210,6 @@ bool BufferPoolManager::setPageLsn(uint32_t pageId, uint64_t lsn) {
 }
 
 // Apply a complete after-image to a pinned page.
-// Validation happens before modifying any page bytes.
 bool BufferPoolManager::applyPageUpdate(
     uint32_t pageId,
     const PageBuffer& afterImage,
@@ -159,17 +223,14 @@ bool BufferPoolManager::applyPageUpdate(
 
     BufferFrame& frame = frames[it->second];
 
-    // Updating an unpinned page could race with eviction.
     if (frame.pinCount == 0) {
         return false;
     }
 
-    // Every page update must have a newer WAL position.
     if (lsn == 0 || lsn <= frame.pageLsn) {
         return false;
     }
 
-    // All validation succeeded. Apply the update.
     frame.data = afterImage;
     frame.pageLsn = lsn;
     frame.isDirty = true;

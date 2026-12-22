@@ -1,3 +1,4 @@
+
 #include "recovery_manager.h"
 
 #include <algorithm>
@@ -12,17 +13,12 @@ namespace {
 constexpr size_t CLR_LSN_SIZE = sizeof(uint64_t);
 constexpr size_t CLR_PAYLOAD_SIZE = CLR_LSN_SIZE + PAGE_SIZE;
 
-// A CLR stores:
-// 1. The LSN of the UPDATE being undone.
-// 2. The page image that restores the state before that UPDATE.
 std::vector<uint8_t> makeClrPayload(
     uint64_t originalLsn,
     const std::array<uint8_t, PAGE_SIZE>& image
 ) {
     if (originalLsn == 0) {
-        throw std::invalid_argument(
-            "Cannot create a CLR for LSN zero"
-        );
+        throw std::invalid_argument("Cannot create a CLR for LSN zero");
     }
 
     std::vector<uint8_t> payload(CLR_PAYLOAD_SIZE);
@@ -87,14 +83,8 @@ RecoveryManager::RecoveryManager(
 }
 
 void RecoveryManager::recover() {
-    // First restore every page image represented in the WAL.
-    // This also replays CLRs from any previously interrupted recovery.
     redoRecords();
-
-    // Then undo transactions that never reached COMMIT or ABORT.
     undoIncompleteTransactions();
-
-    // Make sure all recovery-generated WAL records are durable.
     walManager.flush();
 }
 
@@ -118,14 +108,10 @@ void RecoveryManager::redoRecords() {
                     &error)) {
                 throw std::runtime_error(
                     "Cannot redo UPDATE record at LSN " +
-                    std::to_string(record.lsn) +
-                    ": " + error
+                    std::to_string(record.lsn) + ": " + error
                 );
             }
 
-            // UPDATE records contain complete after-images.
-            // Replaying records in LSN order leaves each page at its
-            // latest logged state.
             diskManager.writePage(
                 record.pageId,
                 reinterpret_cast<const char*>(
@@ -133,8 +119,7 @@ void RecoveryManager::redoRecords() {
                 )
             );
         }
-
-        if (record.type == WalRecordType::CLR) {
+        else if (record.type == WalRecordType::CLR) {
             if (record.pageId == WAL_NO_PAGE_ID) {
                 throw std::runtime_error(
                     "CLR record does not contain a valid page ID"
@@ -154,7 +139,6 @@ void RecoveryManager::redoRecords() {
                 );
             }
 
-            // A CLR's image is the result of undoing its original UPDATE.
             diskManager.writePage(
                 record.pageId,
                 reinterpret_cast<const char*>(image.data())
@@ -167,11 +151,9 @@ void RecoveryManager::undoIncompleteTransactions() {
     const std::vector<WalRecord> records = walManager.readAll();
 
     std::unordered_map<uint64_t, TransactionInfo> transactions;
-
-    // Tracks UPDATE records already undone by a durable CLR.
     std::unordered_set<uint64_t> compensatedUpdates;
 
-    // Analysis phase: identify transaction states and their last LSNs.
+    // Identify incomplete transactions and their latest WAL records.
     for (const WalRecord& record : records) {
         if (record.transactionId == 0) {
             continue;
@@ -215,91 +197,100 @@ void RecoveryManager::undoIncompleteTransactions() {
         }
     }
 
-    // Undo active transactions newest-first.
-    for (auto transactionIt = transactions.begin();
-         transactionIt != transactions.end();
-         ++transactionIt) {
+    // Collect UPDATE records belonging to incomplete transactions.
+    std::vector<const WalRecord*> updatesToUndo;
 
-        const uint64_t transactionId = transactionIt->first;
-        TransactionInfo& transaction = transactionIt->second;
+    for (const WalRecord& record : records) {
+        if (record.type != WalRecordType::UPDATE ||
+            record.transactionId == 0) {
+            continue;
+        }
+
+        auto transactionIt =
+            transactions.find(record.transactionId);
+
+        if (transactionIt == transactions.end() ||
+            !transactionIt->second.active) {
+            continue;
+        }
+
+        if (compensatedUpdates.count(record.lsn) != 0) {
+            continue;
+        }
+
+        updatesToUndo.push_back(&record);
+    }
+
+    // Undo all transactions in global reverse WAL order.
+    std::sort(
+        updatesToUndo.begin(),
+        updatesToUndo.end(),
+        [](const WalRecord* left, const WalRecord* right) {
+            return left->lsn > right->lsn;
+        }
+    );
+
+    for (const WalRecord* update : updatesToUndo) {
+        if (update->pageId == WAL_NO_PAGE_ID) {
+            throw std::runtime_error(
+                "Cannot undo UPDATE without a page ID"
+            );
+        }
+
+        WalPageUpdatePayload payload;
+        std::string error;
+
+        if (!deserializePageUpdatePayload(
+                update->payload,
+                payload,
+                &error)) {
+            throw std::runtime_error(
+                "Cannot undo UPDATE record at LSN " +
+                std::to_string(update->lsn) + ": " + error
+            );
+        }
+
+        TransactionInfo& transaction =
+            transactions.at(update->transactionId);
+
+        WalRecord clr;
+        clr.type = WalRecordType::CLR;
+        clr.transactionId = update->transactionId;
+        clr.pageId = update->pageId;
+        clr.previousLsn = transaction.lastLsn;
+        clr.payload = makeClrPayload(
+            update->lsn,
+            payload.beforeImage
+        );
+
+        const uint64_t clrLsn = walManager.appendAndFlush(clr);
+        transaction.lastLsn = clrLsn;
+
+        diskManager.writePage(
+            update->pageId,
+            reinterpret_cast<const char*>(
+                payload.beforeImage.data()
+            )
+        );
+
+        compensatedUpdates.insert(update->lsn);
+    }
+
+    // All incomplete transactions have now been rolled back.
+    for (auto& entry : transactions) {
+        const uint64_t transactionId = entry.first;
+        TransactionInfo& transaction = entry.second;
 
         if (!transaction.active) {
             continue;
         }
 
-        for (auto recordIt = records.rbegin();
-             recordIt != records.rend();
-             ++recordIt) {
-
-            const WalRecord& update = *recordIt;
-
-            if (update.transactionId != transactionId ||
-                update.type != WalRecordType::UPDATE) {
-                continue;
-            }
-
-            // A previous recovery attempt may already have undone it.
-            if (compensatedUpdates.count(update.lsn) != 0) {
-                continue;
-            }
-
-            if (update.pageId == WAL_NO_PAGE_ID) {
-                throw std::runtime_error(
-                    "Cannot undo UPDATE without a page ID"
-                );
-            }
-
-            WalPageUpdatePayload payload;
-            std::string error;
-
-            if (!deserializePageUpdatePayload(
-                    update.payload,
-                    payload,
-                    &error)) {
-                throw std::runtime_error(
-                    "Cannot undo UPDATE record at LSN " +
-                    std::to_string(update.lsn) +
-                    ": " + error
-                );
-            }
-
-            // Write and flush the CLR before changing the database page.
-            // If recovery crashes after this point, the next recovery
-            // will redo this CLR and skip the original UPDATE.
-            WalRecord clr;
-            clr.type = WalRecordType::CLR;
-            clr.transactionId = transactionId;
-            clr.pageId = update.pageId;
-            clr.previousLsn = transaction.lastLsn;
-            clr.payload = makeClrPayload(
-                update.lsn,
-                payload.beforeImage
-            );
-
-            const uint64_t clrLsn =
-                walManager.appendAndFlush(clr);
-
-            transaction.lastLsn = clrLsn;
-
-            // DiskManager writes the complete page and calls fsync().
-            diskManager.writePage(
-                update.pageId,
-                reinterpret_cast<const char*>(
-                    payload.beforeImage.data()
-                )
-            );
-
-            compensatedUpdates.insert(update.lsn);
-        }
-
-        // All updates have been undone. Now make ABORT durable.
         WalRecord abortRecord;
         abortRecord.type = WalRecordType::ABORT;
         abortRecord.transactionId = transactionId;
         abortRecord.previousLsn = transaction.lastLsn;
 
         walManager.appendAndFlush(abortRecord);
-
         transaction.active = false;
     }
 }

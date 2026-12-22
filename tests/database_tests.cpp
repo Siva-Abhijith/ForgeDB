@@ -85,6 +85,145 @@ int main() {
             cout << "[PASS] Multiple tables persisted after restart\n";
         }
 
+        // A failed catalog publication may leave an unowned reserved page,
+        // but the allocator must never reuse that page ID after restart.
+        const string failedDatabaseFile = "database_catalog_failure.db";
+        const string validCatalogFile = "database_catalog_recovery.fdb";
+        const string missingCatalogFile = "missing_catalog_directory/catalog.fdb";
+        remove(failedDatabaseFile.c_str());
+        remove(validCatalogFile.c_str());
+        remove((failedDatabaseFile + ".wal").c_str());
+
+        {
+            Database database(failedDatabaseFile, missingCatalogFile);
+            bool creationFailed = false;
+
+            try {
+                database.createTable("orphaned");
+            } catch (const exception&) {
+                creationFailed = true;
+            }
+
+            check(creationFailed, "Table creation unexpectedly succeeded with an invalid catalog path");
+            check(
+                database.getDiskManager().getPageCount() == 1,
+                "Failed table creation did not preserve its page reservation"
+            );
+        }
+
+        {
+            Database database(failedDatabaseFile, validCatalogFile);
+            check(database.createTable("survivor"), "Could not create table after failed catalog publication");
+
+            TableInfo survivor;
+            check(database.getCatalog().getTable("survivor", survivor), "Surviving table was not cataloged");
+            check(
+                survivor.pageIds.size() == 1 && survivor.pageIds[0] == 1,
+                "Allocator reused an orphaned page ID after restart"
+            );
+        }
+
+        remove(failedDatabaseFile.c_str());
+        remove((failedDatabaseFile + ".wal").c_str());
+        remove(validCatalogFile.c_str());
+
+        // A committed page update must be redone even when its dirty buffer
+        // was never flushed before the Database instance is destroyed.
+        const string committedDatabaseFile = "database_committed_recovery.db";
+        const string committedCatalogFile = "database_committed_recovery.fdb";
+        remove(committedDatabaseFile.c_str());
+        remove((committedDatabaseFile + ".wal").c_str());
+        remove(committedCatalogFile.c_str());
+
+        uint32_t committedPageId = 0;
+        PageBuffer committedImage{};
+        committedImage.fill(static_cast<char>(0x5A));
+
+        {
+            Database database(committedDatabaseFile, committedCatalogFile);
+            committedPageId = database.getPageAllocator().allocatePage();
+
+            auto transaction = database.getTransactionManager().beginTransaction();
+            database.getTransactionManager().updatePage(
+                transaction->getTransactionId(),
+                database.getBufferPoolManager(),
+                committedPageId,
+                committedImage
+            );
+            database.getTransactionManager().commitTransaction(
+                transaction->getTransactionId()
+            );
+            // Intentionally do not flush the buffer pool. COMMIT is durable.
+        }
+
+        {
+            Database database(committedDatabaseFile, committedCatalogFile);
+            PageBuffer recoveredImage{};
+            database.getDiskManager().readPage(
+                committedPageId,
+                recoveredImage.data()
+            );
+            check(
+                recoveredImage == committedImage,
+                "Committed page update was not redone during database startup"
+            );
+        }
+
+        remove(committedDatabaseFile.c_str());
+        remove((committedDatabaseFile + ".wal").c_str());
+        remove(committedCatalogFile.c_str());
+
+        // An incomplete transaction may have written its dirty page to disk.
+        // Startup recovery must restore the before-image before opening tables.
+        const string incompleteDatabaseFile = "database_incomplete_recovery.db";
+        const string incompleteCatalogFile = "database_incomplete_recovery.fdb";
+        remove(incompleteDatabaseFile.c_str());
+        remove((incompleteDatabaseFile + ".wal").c_str());
+        remove(incompleteCatalogFile.c_str());
+
+        uint32_t incompletePageId = 0;
+        PageBuffer incompleteImage{};
+        incompleteImage.fill(static_cast<char>(0x6B));
+
+        {
+            Database database(incompleteDatabaseFile, incompleteCatalogFile);
+            incompletePageId = database.getPageAllocator().allocatePage();
+
+            auto transaction = database.getTransactionManager().beginTransaction();
+            database.getTransactionManager().updatePage(
+                transaction->getTransactionId(),
+                database.getBufferPoolManager(),
+                incompletePageId,
+                incompleteImage
+            );
+
+            // Force the uncommitted image to disk. BufferPoolManager flushes
+            // the WAL first, so recovery has the UPDATE record after restart.
+            database.flushAll();
+            // Intentionally omit COMMIT and ABORT to simulate a crash.
+        }
+
+        {
+            Database database(incompleteDatabaseFile, incompleteCatalogFile);
+            PageBuffer recoveredImage{};
+            database.getDiskManager().readPage(
+                incompletePageId,
+                recoveredImage.data()
+            );
+            check(
+                all_of(
+                    recoveredImage.begin(),
+                    recoveredImage.end(),
+                    [](char value) { return value == 0; }
+                ),
+                "Incomplete transaction was not undone during database startup"
+            );
+        }
+
+        remove(incompleteDatabaseFile.c_str());
+        remove((incompleteDatabaseFile + ".wal").c_str());
+        remove(incompleteCatalogFile.c_str());
+
         // Remove isolated test files.
         remove(databaseFile.c_str());
         remove(catalogFile.c_str());

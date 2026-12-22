@@ -7,6 +7,8 @@
 #include "storage/slotted_page_manager.h"
 #include "storage/table.h"
 #include "storage/indexed_table.h"
+#include "storage/wal_manager.h"
+#include "storage/recovery_manager.h"
 
 using namespace std;
 
@@ -28,13 +30,16 @@ int main() {
         remove(databaseFile.c_str());
         remove(catalogFile.c_str());
         remove(counterFile.c_str());
+        remove((databaseFile + ".wal").c_str());
 
         // Test 1: Create a typed table and its primary-key index.
         {
             DiskManager disk(databaseFile);
-            BufferPoolManager pool(8, disk);
+            WalManager wal(databaseFile + ".wal");
+            BufferPoolManager pool(8, disk, &wal);
+            TransactionManager transactions(wal);
             PageAllocator allocator(disk);
-            SlottedPageManager pageManager(pool);
+            SlottedPageManager pageManager(pool, &transactions);
             Catalog catalog(catalogFile);
 
             // Allocate and initialize the first data page.
@@ -86,13 +91,64 @@ int main() {
                 catalog,
                 allocator,
                 pool,
-                1
+                1,
+                &transactions
             );
 
             indexMetadataPageId =
                 indexed.getIndexMetadataPageId();
 
             string error;
+
+            // Force the index-page write to fail after the row page has
+            // already been updated. The shared transaction must undo the row.
+            {
+                IndexMetadataManager metadataManager(allocator, pool);
+                IndexMetadata metadata;
+                check(
+                    metadataManager.loadMetadata(
+                        indexed.getIndexMetadataPageId(), metadata),
+                    "Could not load index metadata for rollback test"
+                );
+
+                PageBuffer* rootFrame = pool.fetchPage(metadata.rootPageId);
+                check(rootFrame != nullptr,
+                      "Could not fetch index root for rollback test");
+                PageBuffer rootImage = *rootFrame;
+                check(pool.unpinPage(metadata.rootPageId),
+                      "Could not unpin index root for rollback test");
+
+                auto blocker = transactions.beginTransaction();
+                transactions.updatePage(
+                    blocker->getTransactionId(),
+                    pool,
+                    metadata.rootPageId,
+                    rootImage
+                );
+
+                check(
+                    !indexed.insert(
+                        100,
+                        Row{int64_t(100), string("rollback"), string("must not remain")},
+                        error
+                    ),
+                    "Insert unexpectedly succeeded while the index page was locked"
+                );
+
+                Row rolledBackRow;
+                check(
+                    !indexed.search(100, rolledBackRow, error),
+                    "Index entry remained after failed indexed insertion"
+                );
+                check(
+                    table.getRecordCount() == 0,
+                    "Table row remained after failed indexed insertion"
+                );
+
+                transactions.abortTransaction(blocker->getTransactionId());
+            }
+
+            cout << "[PASS] Failed index write rolls back the inserted table row\n";
 
             // Insert three rows.
             check(
@@ -134,7 +190,77 @@ int main() {
                 "Third indexed insertion failed: " + error
             );
 
+            // Each indexed insert must log both the table-page update and
+            // the index-page update under one shared transaction ID.
+            {
+                const auto records = wal.readAll();
+                std::unordered_map<uint64_t, size_t> updateCounts;
+                for (const WalRecord& record : records) {
+                    if (record.type == WalRecordType::UPDATE) {
+                        updateCounts[record.transactionId]++;
+                    }
+                }
+                bool foundCombinedTransaction = false;
+                for (const auto& entry : updateCounts) {
+                    if (entry.second >= 2) {
+                        foundCombinedTransaction = true;
+                        break;
+                    }
+                }
+                check(
+                    foundCombinedTransaction,
+                    "Row and index changes were not written in one transaction"
+                );
+            }
+
             cout << "[PASS] Typed row insertion through primary-key index\n";
+            cout << "[PASS] Row and index page updates share one WAL transaction\n";
+
+            // Force index deletion to fail after the table row is deleted.
+            // The transaction must restore the row before returning failure.
+            {
+                IndexMetadataManager metadataManager(allocator, pool);
+                IndexMetadata metadata;
+                check(
+                    metadataManager.loadMetadata(
+                        indexed.getIndexMetadataPageId(), metadata),
+                    "Could not load index metadata for delete rollback test"
+                );
+
+                PageBuffer* rootFrame = pool.fetchPage(metadata.rootPageId);
+                check(rootFrame != nullptr,
+                      "Could not fetch index root for delete rollback test");
+                PageBuffer rootImage = *rootFrame;
+                check(pool.unpinPage(metadata.rootPageId),
+                      "Could not unpin index root for delete rollback test");
+
+                auto blocker = transactions.beginTransaction();
+                transactions.updatePage(
+                    blocker->getTransactionId(),
+                    pool,
+                    metadata.rootPageId,
+                    rootImage
+                );
+
+                check(
+                    !indexed.erase(103, error),
+                    "Delete unexpectedly succeeded while the index page was locked"
+                );
+
+                Row restoredRow;
+                check(
+                    indexed.search(103, restoredRow, error),
+                    "Table row was not restored after failed indexed deletion"
+                );
+                check(
+                    get<int64_t>(restoredRow[0]) == 103,
+                    "Restored row has the wrong primary key"
+                );
+
+                transactions.abortTransaction(blocker->getTransactionId());
+            }
+
+            cout << "[PASS] Failed index delete restores the table row\n";
 
             // Test 2: Reject duplicate primary keys.
             check(
@@ -292,9 +418,13 @@ int main() {
         // Test 8: Reopen the database and recover the index.
         {
             DiskManager disk(databaseFile);
-            BufferPoolManager pool(8, disk);
+            WalManager wal(databaseFile + ".wal");
+            RecoveryManager recovery(wal, disk);
+            recovery.recover();
+            BufferPoolManager pool(8, disk, &wal);
+            TransactionManager transactions(wal);
             PageAllocator allocator(disk);
-            SlottedPageManager pageManager(pool);
+            SlottedPageManager pageManager(pool, &transactions);
             Catalog catalog(catalogFile);
 
             Table table(
@@ -312,7 +442,8 @@ int main() {
                 catalog,
                 allocator,
                 pool,
-                1
+                1,
+                &transactions
             );
 
             check(
@@ -423,6 +554,7 @@ int main() {
         remove(databaseFile.c_str());
         remove(catalogFile.c_str());
         remove(counterFile.c_str());
+        remove((databaseFile + ".wal").c_str());
 
         cout << "\nAll indexed table consistency tests passed.\n";
         return 0;
@@ -433,6 +565,7 @@ int main() {
         remove(databaseFile.c_str());
         remove(catalogFile.c_str());
         remove(counterFile.c_str());
+        remove((databaseFile + ".wal").c_str());
 
         return 1;
     }

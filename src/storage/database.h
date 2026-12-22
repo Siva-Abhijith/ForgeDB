@@ -1,3 +1,4 @@
+
 #pragma once
 
 #include <bits/stdc++.h>
@@ -10,6 +11,7 @@
 #include "catalog.h"
 #include "table.h"
 #include "page_allocator.h"
+#include "transaction/transaction_manager.h"
 
 using namespace std;
 
@@ -18,37 +20,55 @@ private:
     // Disk manager must be initialized first.
     DiskManager db;
 
-    // WAL must exist before recovery starts.
+    // One shared WAL instance for recovery and transactions.
     WalManager walManager;
 
-    // Shared page cache. Constructed only after recovery completes.
-    BufferPoolManager bufferPool;
-
-    // Typed record storage uses the shared buffer pool.
-    SlottedPageManager slottedPageManager;
-
-    // Allocates unique disk page IDs.
-    PageAllocator pageAllocator;
-
-    // Stores table definitions and page ownership.
-    Catalog catalog;
-
-    // Run recovery before constructing the buffer pool.
+    // Recovery runs before the buffer pool is constructed.
     static DiskManager& recoverBeforeBufferPool(
         DiskManager& disk,
         WalManager& wal
     ) {
         RecoveryManager recovery(wal, disk);
         recovery.recover();
-
         return disk;
     }
 
-    // Initializes an empty legacy page.
+    // Shared page cache with WAL-before-data enforcement.
+    BufferPoolManager bufferPool;
+
+    // Uses the same WAL manager as the buffer pool and recovery.
+    TransactionManager transactionManager;
+
+    SlottedPageManager slottedPageManager;
+    PageAllocator pageAllocator;
+    Catalog catalog;
+
     void initializePage(uint32_t pageId) {
         Page emptyPage;
-        PageBuffer buffer = serializePage(emptyPage);
-        db.writePage(pageId, buffer.data());
+        PageBuffer image = serializePage(emptyPage);
+
+        auto transaction = transactionManager.beginTransaction();
+        try {
+            transactionManager.updatePage(
+                transaction->getTransactionId(),
+                bufferPool,
+                pageId,
+                image
+            );
+            transactionManager.commitTransaction(
+                transaction->getTransactionId()
+            );
+        } catch (...) {
+            try {
+                transactionManager.abortTransaction(
+                    transaction->getTransactionId()
+                );
+            } catch (...) {
+                // Leave the original failure intact. Startup recovery will
+                // undo any transaction that could not be fully aborted.
+            }
+            throw;
+        }
     }
 
 public:
@@ -60,16 +80,16 @@ public:
         : db(databaseFile),
           walManager(databaseFile + ".wal"),
           bufferPool(
-            bufferPoolSize,
-            recoverBeforeBufferPool(db, walManager),
-            &walManager
-        ),
-          slottedPageManager(bufferPool),
+              bufferPoolSize,
+              recoverBeforeBufferPool(db, walManager),
+              &walManager
+          ),
+          transactionManager(walManager),
+          slottedPageManager(bufferPool, &transactionManager),
           pageAllocator(db),
           catalog(catalogFile) {
     }
 
-    // Creates a legacy table.
     bool createTable(const string& tableName) {
         if (catalog.tableExists(tableName)) {
             return false;
@@ -81,7 +101,6 @@ public:
         return catalog.createTable(tableName, pageId);
     }
 
-    // Opens a table with the shared typed storage manager.
     unique_ptr<Table> openTable(const string& tableName) {
         if (!catalog.tableExists(tableName)) {
             throw runtime_error(
@@ -97,11 +116,12 @@ public:
             pageAllocator,
             slottedPageManager,
             tableName,
-            counterFile
+            counterFile,
+            &transactionManager,
+            &bufferPool
         );
     }
 
-    // Creates a table with a typed schema.
     bool createTable(
         const string& tableName,
         const TableSchema& schema
@@ -116,7 +136,6 @@ public:
             throw runtime_error("Invalid table schema: " + error);
         }
 
-        // Allocate and initialize the first slotted data page.
         uint32_t pageId = pageAllocator.allocatePage();
 
         if (!slottedPageManager.createPage(pageId)) {
@@ -125,7 +144,6 @@ public:
             );
         }
 
-        // Store the schema and page ownership in the catalog.
         TableInfo info;
         info.name = tableName;
         info.pageIds.push_back(pageId);
@@ -134,42 +152,38 @@ public:
         return catalog.createTable(info);
     }
 
-    // Provides access to the disk manager.
     DiskManager& getDiskManager() {
         return db;
     }
 
-    // Provides access to the WAL manager.
     WalManager& getWalManager() {
         return walManager;
     }
 
-    // Provides access to the shared buffer pool.
     BufferPoolManager& getBufferPoolManager() {
         return bufferPool;
     }
 
-    // Provides access to typed page storage.
     SlottedPageManager& getSlottedPageManager() {
         return slottedPageManager;
     }
 
-    // Provides access to the page allocator.
     PageAllocator& getPageAllocator() {
         return pageAllocator;
     }
 
-    // Provides access to the catalog.
     Catalog& getCatalog() {
         return catalog;
     }
 
-    // Flushes dirty cached pages.
+    TransactionManager& getTransactionManager() {
+        return transactionManager;
+    }
+
     void flushAll() {
         bufferPool.flushAll();
     }
 
-    // Lists all registered tables.
     void listTables() const {
         catalog.listTables();
     }

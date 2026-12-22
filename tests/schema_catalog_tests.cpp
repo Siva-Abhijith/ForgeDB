@@ -14,10 +14,13 @@ void check(bool condition, const string& message) {
 int main() {
     const string testFile = "schema_catalog_test.fdb";
     const string legacyFile = "legacy_catalog_test.fdb";
+    const string uncertainFile = "catalog_uncertain_durability_test.fdb";
 
     try {
         remove(testFile.c_str());
         remove(legacyFile.c_str());
+        remove(uncertainFile.c_str());
+        remove(uncertainFile.c_str());
 
         // Test 1: Create a table with a schema.
         uint32_t metadataPageId = 8;
@@ -159,7 +162,96 @@ int main() {
             cout << "[PASS] Schema survives catalog updates\n";
         }
 
-        // Test 4: Reject duplicate column names.
+        // Test 4: Reject invalid and already-owned page IDs.
+        {
+            Catalog catalog(testFile);
+            bool rejectedSentinel = false;
+            bool rejectedDuplicate = false;
+
+            try {
+                catalog.addPage("cache", NO_INDEX_METADATA_PAGE);
+            } catch (const exception&) {
+                rejectedSentinel = true;
+            }
+
+            try {
+                catalog.addPage("cache", 9);
+            } catch (const exception&) {
+                rejectedDuplicate = true;
+            }
+
+            check(rejectedSentinel, "Reserved sentinel page ID was accepted");
+            check(rejectedDuplicate, "Already-owned page ID was accepted");
+
+            TableInfo unchanged;
+            check(catalog.getTable("cache", unchanged), "Catalog table disappeared");
+            check(unchanged.pageIds.size() == 3, "Rejected page update changed catalog state");
+
+            cout << "[PASS] Invalid page ownership updates rejected\n";
+        }
+
+        // Test 5: A post-rename directory-sync failure must not roll the
+        // in-memory catalog back while the replacement file is already visible.
+        {
+            auto failDirectorySync = [](int) {
+                errno = EIO;
+                return -1;
+            };
+
+            Catalog catalog(uncertainFile, failDirectorySync);
+
+            TableInfo info;
+            info.name = "durable_state";
+            info.pageIds = { 20 };
+
+            bool durabilityUncertain = false;
+            try {
+                catalog.createTable(info);
+            }
+            catch (const CatalogDurabilityUncertain&) {
+                durabilityUncertain = true;
+            }
+
+            check(
+                durabilityUncertain,
+                "Directory-sync failure was not reported as uncertain durability"
+            );
+            check(
+                catalog.tableExists("durable_state"),
+                "In-memory catalog rolled back after the replacement became visible"
+            );
+
+            Catalog reopened(uncertainFile);
+            check(
+                reopened.tableExists("durable_state"),
+                "Renamed catalog was not visible after directory-sync failure"
+            );
+
+            bool pageUpdateUncertain = false;
+            try {
+                catalog.addPage("durable_state", 21);
+            }
+            catch (const CatalogDurabilityUncertain&) {
+                pageUpdateUncertain = true;
+            }
+
+            check(
+                pageUpdateUncertain,
+                "Page update did not report uncertain durability"
+            );
+
+            TableInfo updated;
+            check(
+                catalog.getTable("durable_state", updated) &&
+                updated.pageIds.size() == 2 &&
+                updated.pageIds[1] == 21,
+                "In-memory page list disagrees with the visible replacement"
+            );
+
+            cout << "[PASS] Catalog state preserved after post-rename sync failure\n";
+        }
+
+        // Test 6: Reject duplicate column names.
         {
             TableSchema invalidSchema;
 
@@ -181,7 +273,7 @@ int main() {
             );
         }
 
-        // Test 5: Reject a TEXT primary key.
+        // Test 7: Reject a TEXT primary key.
         {
             TableSchema invalidSchema;
 
@@ -197,7 +289,7 @@ int main() {
             );
         }
 
-        // Test 6: Reject multiple primary keys.
+        // Test 8: Reject multiple primary keys.
         {
             TableSchema invalidSchema;
 
@@ -221,7 +313,7 @@ int main() {
 
         cout << "[PASS] Invalid schema rejection\n";
 
-        // Test 7: Load an original-format catalog.
+        // Test 9: Load an original-format catalog.
         {
             ofstream legacy(legacyFile);
 
@@ -259,6 +351,7 @@ int main() {
 
         remove(testFile.c_str());
         remove(legacyFile.c_str());
+        remove(uncertainFile.c_str());
 
         cout << "\nAll schema catalog tests passed.\n";
 
@@ -269,6 +362,7 @@ int main() {
 
         remove(testFile.c_str());
         remove(legacyFile.c_str());
+        remove(uncertainFile.c_str());
 
         return 1;
     }

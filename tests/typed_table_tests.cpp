@@ -62,8 +62,8 @@ int main() {
         assert(error.empty());
         assert(table->getRecordCount() == 1);
 
-        // Flush cached pages before closing the database.
-        database.flushAll();
+        // Intentionally do not flush. The committed WAL records must be
+        // sufficient to restore the typed page after a restart.
     }
 
     // Phase 2: Reopen the database and read the saved row.
@@ -103,7 +103,8 @@ int main() {
         assert(error.empty());
         assert(table->getRecordCount() == 0);
 
-        database.flushAll();
+        // Do not flush the deletion. Recovery must redo its committed WAL
+        // image instead of relying on a data-page write before shutdown.
     }
 
     // Phase 3: Restart again and verify deletion persisted.

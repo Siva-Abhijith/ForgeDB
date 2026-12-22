@@ -6,6 +6,8 @@
 #include <vector>
 
 #include "storage/slotted_page_manager.h"
+#include "storage/recovery_manager.h"
+#include "storage/wal_manager.h"
 
 // Fails immediately when a test condition is false.
 void check(bool condition, const std::string& message) {
@@ -115,6 +117,61 @@ int main() {
         }
 
         std::remove(databaseFile.c_str());
+
+        // WAL-backed page creation and updates must survive a restart even
+        // when dirty buffer-pool pages were never flushed to the data file.
+        const std::string walDatabaseFile = "slotted_manager_wal_test.db";
+        const std::string walFile = walDatabaseFile + ".wal";
+        std::remove(walDatabaseFile.c_str());
+        std::remove(walFile.c_str());
+
+        uint32_t walPageId = 0;
+        uint32_t walSlotId = 0;
+        const std::vector<uint8_t> walRecord = {'W', 'A', 'L'};
+
+        {
+            DiskManager disk(walDatabaseFile);
+            WalManager wal(walFile);
+            BufferPoolManager pool(3, disk, &wal);
+            TransactionManager transactions(wal);
+            walPageId = disk.reservePage();
+            SlottedPageManager manager(pool, &transactions);
+
+            check(manager.createPage(walPageId),
+                  "Could not WAL-initialize slotted page");
+            check(manager.insertRecord(walPageId, walRecord, walSlotId),
+                  "Could not WAL-insert slotted record");
+
+            const auto records = wal.readAll();
+            size_t committedUpdates = 0;
+            for (const WalRecord& record : records) {
+                if (record.type == WalRecordType::COMMIT) {
+                    ++committedUpdates;
+                }
+            }
+            check(committedUpdates >= 2,
+                  "Page creation and insertion were not committed to WAL");
+            // Intentionally do not flush the buffer pool. Recovery must redo
+            // the committed page images from the WAL.
+        }
+
+        {
+            DiskManager disk(walDatabaseFile);
+            WalManager wal(walFile);
+            RecoveryManager recovery(wal, disk);
+            recovery.recover();
+
+            BufferPoolManager pool(3, disk, &wal);
+            SlottedPageManager manager(pool);
+            std::vector<uint8_t> recovered;
+            check(manager.readRecord(walPageId, walSlotId, recovered),
+                  "Committed WAL record was not recovered");
+            check(recovered == walRecord,
+                  "Recovered WAL record contents changed");
+        }
+
+        std::remove(walDatabaseFile.c_str());
+        std::remove(walFile.c_str());
 
         std::cout << "\nAll persistent slotted-page tests passed.\n";
         return 0;

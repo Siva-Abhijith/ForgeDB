@@ -9,6 +9,7 @@
 #include "page_allocator.h"
 #include "slotted_page_manager.h"
 #include "record_codec.h"
+#include "transaction/transaction_manager.h"
 
 using namespace std;
 
@@ -20,6 +21,8 @@ private:
 
     // Null for tables opened through the legacy constructor.
     SlottedPageManager* slottedPageManager = nullptr;
+    TransactionManager* transactionManager = nullptr;
+    BufferPoolManager* bufferPool = nullptr;
 
     string tableName;
     string nextIdFile;
@@ -109,7 +112,18 @@ private:
             }
 
             PageBuffer buffer{};
-            db.readPage(pageId, buffer.data());
+            if (bufferPool != nullptr) {
+                PageBuffer* cachedPage = bufferPool->fetchPage(pageId);
+                if (cachedPage == nullptr) {
+                    throw runtime_error("Could not fetch legacy table page");
+                }
+                buffer = *cachedPage;
+                if (!bufferPool->unpinPage(pageId)) {
+                    throw runtime_error("Could not release legacy table page");
+                }
+            } else {
+                db.readPage(pageId, buffer.data());
+            }
 
             Page loadedPage;
 
@@ -211,6 +225,34 @@ private:
         }
     }
 
+    // Persist a complete legacy page image through WAL when transactions
+    // are available, retaining direct-write compatibility for standalone users.
+    void persistLegacyPage(uint32_t pageId, const PageBuffer& image) {
+        if (transactionManager == nullptr) {
+            db.writePage(pageId, image.data());
+            return;
+        }
+
+        auto transaction = transactionManager->beginTransaction();
+        try {
+            transactionManager->updatePage(
+                transaction->getTransactionId(),
+                *bufferPool,
+                pageId,
+                image
+            );
+            transactionManager->commitTransaction(transaction->getTransactionId());
+        } catch (...) {
+            try {
+                transactionManager->abortTransaction(transaction->getTransactionId());
+            } catch (...) {
+                // Leave the original exception intact; restart recovery will
+                // undo any transaction that could not be fully aborted.
+            }
+            throw;
+        }
+    }
+
     // Checks whether a page belongs to this table.
     bool ownsPage(uint32_t pageId) const {
         return find(pageIds.begin(), pageIds.end(), pageId)
@@ -224,11 +266,15 @@ public:
         Catalog& databaseCatalog,
         PageAllocator& allocator,
         const string& name,
-        const string& counterFile
+        const string& counterFile,
+        TransactionManager* transactions = nullptr,
+        BufferPoolManager* pool = nullptr
     )
         : db(database),
           catalog(databaseCatalog),
           pageAllocator(allocator),
+          transactionManager(transactions),
+          bufferPool(pool),
           tableName(name),
           nextIdFile(counterFile) {
 
@@ -242,12 +288,16 @@ public:
         PageAllocator& allocator,
         SlottedPageManager& pageManager,
         const string& name,
-        const string& counterFile
+        const string& counterFile,
+        TransactionManager* transactions = nullptr,
+        BufferPoolManager* pool = nullptr
     )
         : db(database),
           catalog(databaseCatalog),
           pageAllocator(allocator),
           slottedPageManager(&pageManager),
+          transactionManager(transactions),
+          bufferPool(pool),
           tableName(name),
           nextIdFile(counterFile) {
 
@@ -296,7 +346,7 @@ public:
         }
 
         PageBuffer buffer = serializePage(updatedPage);
-        db.writePage(targetPageId, buffer.data());
+        persistLegacyPage(targetPageId, buffer);
 
         if (creatingNewPage) {
             if (!catalog.addPage(tableName, targetPageId)) {
@@ -321,7 +371,8 @@ public:
         const Row& row,
         uint32_t& pageId,
         uint32_t& slotId,
-        string& error
+        string& error,
+        uint64_t transactionId = 0
     ) {
         if (!typedStorage || slottedPageManager == nullptr) {
             error = "Typed insertion requires a typed table";
@@ -353,7 +404,8 @@ public:
             if (!slottedPageManager->insertRecord(
                     existingPageId,
                     payload,
-                    insertedSlot)) {
+                    insertedSlot,
+                    transactionId)) {
                 error = "Could not insert typed record";
                 return false;
             }
@@ -367,7 +419,7 @@ public:
         // No existing page has enough space. Allocate a new one.
         uint32_t newPageId = pageAllocator.allocatePage();
 
-        if (!slottedPageManager->createPage(newPageId)) {
+        if (!slottedPageManager->createPage(newPageId, transactionId)) {
             error = "Could not initialize new typed data page";
             return false;
         }
@@ -377,7 +429,8 @@ public:
         if (!slottedPageManager->insertRecord(
                 newPageId,
                 payload,
-                insertedSlot)) {
+                insertedSlot,
+                transactionId)) {
             error = "Could not insert record into new typed page";
             return false;
         }
@@ -432,7 +485,8 @@ public:
     bool deleteRow(
         uint32_t pageId,
         uint32_t slotId,
-        string& error
+        string& error,
+        uint64_t transactionId = 0
     ) {
         if (!typedStorage || slottedPageManager == nullptr) {
             error = "Typed deletion requires a typed table";
@@ -444,7 +498,8 @@ public:
             return false;
         }
 
-        if (!slottedPageManager->deleteRecord(pageId, slotId)) {
+        if (!slottedPageManager->deleteRecord(
+                pageId, slotId, transactionId)) {
             error = "Could not delete typed record";
             return false;
         }
@@ -581,7 +636,7 @@ public:
                     }
 
                     PageBuffer buffer = serializePage(updatedPage);
-                    db.writePage(pageIds[pageIndex], buffer.data());
+                    persistLegacyPage(pageIds[pageIndex], buffer);
 
                     pages[pageIndex] = updatedPage;
                     return true;

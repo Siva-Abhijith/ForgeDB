@@ -2,6 +2,7 @@
 #include <chrono>
 #include "index/b_plus_tree.h"
 #include "storage/record_location.h"
+#include "storage/recovery_manager.h"
 
 using namespace std;
 
@@ -473,11 +474,157 @@ void testRepeatedRestarts()
     }
 }
 
+void testInterruptedBPlusTreeSplitRecovery()
+{
+    const string testFile = "b_plus_tree_interrupted_split_test.db";
+    const string walFile = testFile + ".wal";
+    const uint32_t INDEX_ID = 2;
+    uint32_t metadataPageId = INVALID_PAGE_ID;
+    uint32_t originalRootPageId = INVALID_PAGE_ID;
+    uint32_t abandonedRightLeafPageId = INVALID_PAGE_ID;
+    uint32_t abandonedNewRootPageId = INVALID_PAGE_ID;
+
+    remove(testFile.c_str());
+    remove(walFile.c_str());
+
+    try
+    {
+        {
+            DiskManager disk(testFile);
+            PageAllocator allocator(disk);
+            WalManager wal(walFile);
+            BufferPoolManager pool(32, disk, &wal);
+            TransactionManager transactions(wal);
+
+            BPlusTree<int64_t, uint64_t> tree(
+                allocator, pool, transactions, INDEX_ID);
+
+            metadataPageId = tree.getMetadataPageId();
+            originalRootPageId = tree.getRootPageId();
+
+            check(tree.insert(10, 100), "Could not create split recovery key 10");
+            check(tree.insert(20, 200), "Could not create split recovery key 20");
+            check(tree.insert(30, 300), "Could not create split recovery key 30");
+            tree.flush();
+
+            // Simulate the page changes made during a split, but deliberately
+            // leave the transaction incomplete to represent a process crash.
+            const uint32_t rightLeafPageId = allocator.allocatePage();
+            const uint32_t newRootPageId = allocator.allocatePage();
+            abandonedRightLeafPageId = rightLeafPageId;
+            abandonedNewRootPageId = newRootPageId;
+
+            IndexPage leftLeaf;
+            leftLeaf.header.pageId = originalRootPageId;
+            leftLeaf.header.parentPageId = newRootPageId;
+            leftLeaf.header.keyCount = 1;
+            leftLeaf.header.nextLeafPageId = rightLeafPageId;
+            leftLeaf.header.type = IndexPageType::LEAF;
+            leftLeaf.leafEntries[0] = {10, 100};
+
+            IndexPage rightLeaf;
+            rightLeaf.header.pageId = rightLeafPageId;
+            rightLeaf.header.parentPageId = newRootPageId;
+            rightLeaf.header.keyCount = 2;
+            rightLeaf.header.type = IndexPageType::LEAF;
+            rightLeaf.leafEntries[0] = {20, 200};
+            rightLeaf.leafEntries[1] = {30, 300};
+
+            IndexPage newRoot;
+            newRoot.header.pageId = newRootPageId;
+            newRoot.header.parentPageId = INVALID_PAGE_ID;
+            newRoot.header.keyCount = 1;
+            newRoot.header.type = IndexPageType::INTERNAL;
+            newRoot.internalEntries[0].key = 20;
+            newRoot.childPageIds[0] = originalRootPageId;
+            newRoot.childPageIds[1] = rightLeafPageId;
+
+            IndexMetadata changedMetadata;
+            changedMetadata.pageId = metadataPageId;
+            changedMetadata.rootPageId = newRootPageId;
+            changedMetadata.indexId = INDEX_ID;
+
+            auto transaction = transactions.beginTransaction();
+            const uint64_t transactionId = transaction->getTransactionId();
+
+            transactions.updatePage(
+                transactionId, pool, originalRootPageId,
+                serializeIndexPage(leftLeaf));
+            transactions.updatePage(
+                transactionId, pool, rightLeafPageId,
+                serializeIndexPage(rightLeaf));
+            transactions.updatePage(
+                transactionId, pool, newRootPageId,
+                serializeIndexPage(newRoot));
+            transactions.updatePage(
+                transactionId, pool, metadataPageId,
+                serializeIndexMetadata(changedMetadata));
+
+            // Force uncommitted page images to disk. WAL must be durable first.
+            pool.flushAll();
+            check(
+                transactions.getActiveTransactionCount() == 1,
+                "Interrupted split transaction unexpectedly closed");
+            // No COMMIT or ABORT: leaving scope simulates process termination.
+        }
+
+        {
+            DiskManager disk(testFile);
+            WalManager wal(walFile);
+            RecoveryManager recovery(wal, disk);
+            recovery.recover();
+
+            PageAllocator allocator(disk);
+            BufferPoolManager pool(32, disk, &wal);
+            TransactionManager transactions(wal);
+            BPlusTree<int64_t, uint64_t> tree(
+                allocator, pool, transactions, INDEX_ID, metadataPageId);
+
+            check(
+                tree.getRootPageId() == originalRootPageId,
+                "Recovery did not restore the original B+ tree root");
+
+            for (const auto& entry : vector<pair<int64_t, uint64_t>>{
+                     {10, 100}, {20, 200}, {30, 300}})
+            {
+                uint64_t result = 0;
+                check(
+                    tree.search(entry.first, result) && result == entry.second,
+                    "Recovery damaged a key from the original B+ tree");
+            }
+
+            check(
+                transactions.getActiveTransactionCount() == 0,
+                "Recovery left an active transaction after interrupted split");
+
+            // Failed split pages are intentionally not reclaimed. The append-only
+            // allocator must never hand either abandoned page ID out again.
+            const uint32_t nextPageId = allocator.allocatePage();
+            check(
+                nextPageId > max(
+                    abandonedRightLeafPageId,
+                    abandonedNewRootPageId),
+                "Allocator reused a page reserved by the interrupted split");
+        }
+
+        remove(testFile.c_str());
+        remove(walFile.c_str());
+        cout << "[PASS] Interrupted B+ tree split is undone during WAL recovery\n";
+    }
+    catch (...)
+    {
+        remove(testFile.c_str());
+        remove(walFile.c_str());
+        throw;
+    }
+}
+
 void testTransactionalBPlusTree()
 {
     const string testFile = "b_plus_tree_transaction_test.db";
     const string walFile = testFile + ".wal";
     const uint32_t INDEX_ID = 1;
+    const int TOTAL_KEYS = 250;
 
     uint32_t metadataPageId = INVALID_PAGE_ID;
 
@@ -534,18 +681,51 @@ void testTransactionalBPlusTree()
                 "Committed transactional delete did not remove key"
             );
 
+            // More than one leaf's capacity forces a leaf split and a root
+            // update. A further batch forces additional leaf splits.
+            for (int64_t key = 1; key <= TOTAL_KEYS; key++)
+            {
+                if (key == 100)
+                {
+                    continue;
+                }
+
+                check(
+                    tree.insert(key, static_cast<uint64_t>(key * 10)),
+                    "Transactional split insertion failed"
+                );
+            }
+
             check(
-                tree.insert(200, 2000),
-                "Second transactional insert failed"
+                transactions.getActiveTransactionCount() == 0,
+                "A split transaction was not closed"
             );
 
-            tree.flush();
+            for (int64_t key = 1; key <= TOTAL_KEYS; key++)
+            {
+                if (key == 100)
+                {
+                    continue;
+                }
+
+                check(
+                    tree.search(key, result) &&
+                        result == static_cast<uint64_t>(key * 10),
+                    "Transactional split tree lookup failed before restart"
+                );
+            }
+
+            // Intentionally do not flush the buffer pool. The committed WAL
+            // must reconstruct the split pages and root metadata on restart.
         }
 
         {
             DiskManager disk(testFile);
-            PageAllocator allocator(disk);
             WalManager wal(walFile);
+            RecoveryManager recovery(wal, disk);
+            recovery.recover();
+
+            PageAllocator allocator(disk);
             BufferPoolManager pool(128, disk, &wal);
             TransactionManager transactions(wal);
 
@@ -564,18 +744,30 @@ void testTransactionalBPlusTree()
                 "Deleted key returned after reopening"
             );
 
-            check(
-                tree.search(200, result) && result == 2000,
-                "Committed key missing after reopening"
-            );
+            for (int64_t key = 1; key <= TOTAL_KEYS; key++)
+            {
+                if (key == 100)
+                {
+                    continue;
+                }
 
-            tree.flush();
+                check(
+                    tree.search(key, result) &&
+                        result == static_cast<uint64_t>(key * 10),
+                    "Committed split key missing or damaged after recovery"
+                );
+            }
+
+            check(
+                transactions.getActiveTransactionCount() == 0,
+                "Recovery left an active B+ tree transaction"
+            );
         }
 
         remove(testFile.c_str());
         remove(walFile.c_str());
 
-        cout << "[PASS] Transactional B+ tree insert, delete, and reopen\n";
+        cout << "[PASS] Transactional B+ tree splits and WAL recovery after reopen\n";
     }
     catch (...)
     {
@@ -1028,6 +1220,7 @@ int main()
         {
             ScopedTimer timer("Transactional B+ tree test");
             testTransactionalBPlusTree();
+            testInterruptedBPlusTreeSplitRecovery();
         }
         remove(testFile.c_str());
 

@@ -2,12 +2,26 @@
 #pragma once
 
 #include <bits/stdc++.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <system_error>
+#include <functional>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "schema.h"
 
 using namespace std;
 
 // Marks an index metadata page that has not been assigned yet.
 static constexpr uint32_t NO_INDEX_METADATA_PAGE = UINT32_MAX;
+
+// Indicates that the catalog replacement is visible, but its directory
+// entry could not be confirmed durable with fsync().
+class CatalogDurabilityUncertain : public runtime_error {
+public:
+    explicit CatalogDurabilityUncertain(const string& message)
+        : runtime_error(message) {}
+};
 
 // Stores the persistent information owned by one table.
 struct TableInfo {
@@ -27,6 +41,7 @@ private:
 
     // All registered tables, indexed by table name.
     unordered_map<string, TableInfo> tables;
+    function<int(int)> syncDirectory;
 
     static constexpr const char* CATALOG_MAGIC = "FORGEDB_CATALOG";
     static constexpr uint32_t CATALOG_VERSION = 2;
@@ -136,53 +151,170 @@ private:
         return true;
     }
 
-    // Saves the catalog in the version 2 format.
-    void save() const {
-        string temporaryFile = filename + ".tmp";
+    // Writes all bytes, handling interruptions and partial POSIX writes.
+    static void writeFully(int descriptor, const string& contents) {
+        size_t written = 0;
 
-        ofstream file(temporaryFile, ios::trunc);
+        while (written < contents.size()) {
+            ssize_t result = write(
+                descriptor,
+                contents.data() + written,
+                contents.size() - written
+            );
 
-        if (!file.is_open()) {
-            throw runtime_error("Could not open catalog file");
+            if (result < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+
+                throw system_error(
+                    errno,
+                    generic_category(),
+                    "Could not write catalog temporary file"
+                );
+            }
+
+            if (result == 0) {
+                throw runtime_error("Catalog write made no progress");
+            }
+
+            written += static_cast<size_t>(result);
         }
+    }
 
-        file << CATALOG_MAGIC << ' ' << CATALOG_VERSION << '\n';
-        file << tables.size() << '\n';
+    // Saves the catalog using a durable atomic replacement.
+    // Page WAL commits must be durable before callers publish page IDs here.
+    void save() const {
+        ostringstream output;
+        output << CATALOG_MAGIC << ' ' << CATALOG_VERSION << '\n';
+        output << tables.size() << '\n';
 
         for (const auto& entry : tables) {
             const TableInfo& info = entry.second;
 
-            // Write table metadata.
-            file << quoted(info.name) << ' '
-                 << info.pageIds.size() << ' '
-                 << info.schema.columns.size() << ' '
-                 << info.indexMetadataPageId << '\n';
+            output << quoted(info.name) << ' '
+                   << info.pageIds.size() << ' '
+                   << info.schema.columns.size() << ' '
+                   << info.indexMetadataPageId << '\n';
 
-            // Write the data page IDs.
             for (uint32_t pageId : info.pageIds) {
-                file << pageId << ' ';
+                output << pageId << ' ';
             }
+            output << '\n';
 
-            file << '\n';
-
-            // Write the column definitions.
             for (const ColumnDefinition& column : info.schema.columns) {
-                file << quoted(column.name) << ' '
-                     << columnTypeToNumber(column.type) << ' '
-                     << (column.isPrimaryKey ? 1 : 0) << '\n';
+                output << quoted(column.name) << ' '
+                       << columnTypeToNumber(column.type) << ' '
+                       << (column.isPrimaryKey ? 1 : 0) << '\n';
             }
         }
 
-        file.flush();
-
-        if (!file) {
-            throw runtime_error("Failed to save catalog");
+        if (!output) {
+            throw runtime_error("Could not serialize catalog");
         }
 
-        file.close();
+        const string temporaryFile = filename + ".tmp";
+        int descriptor = open(
+            temporaryFile.c_str(),
+            O_WRONLY | O_CREAT | O_TRUNC,
+            0644
+        );
 
-        if (rename(temporaryFile.c_str(), filename.c_str()) != 0) {
-            throw runtime_error("Could not replace catalog file");
+        if (descriptor < 0) {
+            throw system_error(
+                errno,
+                generic_category(),
+                "Could not open catalog temporary file"
+            );
+        }
+
+        bool closed = false;
+        try {
+            const string contents = output.str();
+            writeFully(descriptor, contents);
+
+            if (fsync(descriptor) < 0) {
+                throw system_error(
+                    errno,
+                    generic_category(),
+                    "Could not sync catalog temporary file"
+                );
+            }
+
+            if (close(descriptor) < 0) {
+                descriptor = -1;
+                throw system_error(
+                    errno,
+                    generic_category(),
+                    "Could not close catalog temporary file"
+                );
+            }
+            closed = true;
+            descriptor = -1;
+
+            // Open the directory before rename so failures to open it cannot
+            // happen after the new catalog has become visible.
+            const size_t separator = filename.find_last_of('/');
+            const string directory =
+                separator == string::npos ? "." :
+                (separator == 0 ? "/" : filename.substr(0, separator));
+            int directoryDescriptor = open(
+                directory.c_str(),
+                O_RDONLY | O_DIRECTORY
+            );
+
+            if (directoryDescriptor < 0) {
+                throw system_error(
+                    errno,
+                    generic_category(),
+                    "Could not open catalog directory for syncing"
+                );
+            }
+
+            if (rename(temporaryFile.c_str(), filename.c_str()) < 0) {
+                int renameError = errno;
+                close(directoryDescriptor);
+                throw system_error(
+                    renameError,
+                    generic_category(),
+                    "Could not atomically replace catalog file"
+                );
+            }
+
+            // From this point onward, the new catalog is visible. If syncing
+            // the directory fails, callers must keep the matching in-memory
+            // state rather than rolling it back to the previous catalog.
+            int syncResult = syncDirectory(directoryDescriptor);
+            int syncError = errno;
+            int closeResult = close(directoryDescriptor);
+            int closeError = errno;
+
+            if (syncResult < 0) {
+                throw CatalogDurabilityUncertain(
+                    system_error(
+                        syncError,
+                        generic_category(),
+                        "Catalog was replaced, but its directory could not be synced"
+                    ).what()
+                );
+            }
+
+            if (closeResult < 0) {
+                throw CatalogDurabilityUncertain(
+                    system_error(
+                        closeError,
+                        generic_category(),
+                        "Catalog was replaced, but its directory descriptor could not be closed cleanly"
+                    ).what()
+                );
+            }
+        }
+        catch (...) {
+            if (descriptor >= 0 && !closed) {
+                close(descriptor);
+            }
+            unlink(temporaryFile.c_str());
+            throw;
         }
     }
 
@@ -316,7 +448,22 @@ private:
 
 public:
     explicit Catalog(const string& catalogFile = "catalog.fdb")
-        : filename(catalogFile) {
+        : Catalog(catalogFile, [](int descriptor) {
+              return fsync(descriptor);
+          }) {}
+
+    // The injectable directory sync operation makes post-rename durability
+    // failures testable without relying on a particular filesystem failure.
+    Catalog(
+        const string& catalogFile,
+        function<int(int)> directorySyncOperation
+    )
+        : filename(catalogFile),
+          syncDirectory(move(directorySyncOperation)) {
+
+        if (!syncDirectory) {
+            throw invalid_argument("Catalog directory sync operation is empty");
+        }
 
         ifstream file(filename);
 
@@ -409,6 +556,9 @@ public:
         try {
             save();
         }
+        catch (const CatalogDurabilityUncertain&) {
+            throw;
+        }
         catch (...) {
             tables.erase(info.name);
             throw;
@@ -425,6 +575,10 @@ public:
             return false;
         }
 
+        if (pageId == NO_INDEX_METADATA_PAGE) {
+            throw runtime_error("Invalid data page ID");
+        }
+
         if (pageIsOwned(pageId)) {
             throw runtime_error("Disk page is already allocated");
         }
@@ -433,6 +587,9 @@ public:
 
         try {
             save();
+        }
+        catch (const CatalogDurabilityUncertain&) {
+            throw;
         }
         catch (...) {
             it->second.pageIds.pop_back();
@@ -465,6 +622,9 @@ public:
         try {
             save();
         }
+        catch (const CatalogDurabilityUncertain&) {
+            throw;
+        }
         catch (...) {
             it->second.schema = move(previousSchema);
             throw;
@@ -494,6 +654,9 @@ public:
 
         try {
             save();
+        }
+        catch (const CatalogDurabilityUncertain&) {
+            throw;
         }
         catch (...) {
             it->second.indexMetadataPageId = previousPageId;

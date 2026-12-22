@@ -1,21 +1,36 @@
-
 # CMake build output
-build/
+/build/
+/build_*/
+/cmake-build-*/
 
-# Compiled executables
-forgedb
+# Compiled binaries and object files
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
 
-# Local database files
-*.fdb
+# ForgeDB runtime database files
 *.db
-
-# Local persistent ID counter
-next_id.txt
-
-# Temporary and editor files
-*.tmp
-.vscode/
+*.db-wal
+*.wal
+*.fdb
+*.fdb.tmp
 
 # Python generated files
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db

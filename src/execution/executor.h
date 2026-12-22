@@ -96,7 +96,8 @@ private:
             database.getCatalog(),
             database.getPageAllocator(),
             database.getBufferPoolManager(),
-            getIndexId(tableName)
+            getIndexId(tableName),
+            &database.getTransactionManager()
         );
     }
 

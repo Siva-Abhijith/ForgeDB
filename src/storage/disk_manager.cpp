@@ -272,6 +272,27 @@ void DiskManager::readPage(
     );
 }
 
+uint32_t DiskManager::reservePage() {
+    const uint32_t pageId = getPageCount();
+    if (pageId == std::numeric_limits<uint32_t>::max()) {
+        throw std::overflow_error("Database page ID limit reached");
+    }
+
+    const uint64_t offset = getPhysicalOffset(pageId);
+    if (offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) - PAGE_SIZE) {
+        throw std::overflow_error("Database page offset exceeds supported file size");
+    }
+
+    const off_t newSize = static_cast<off_t>(offset + PAGE_SIZE);
+    if (ftruncate(fileDescriptor, newSize) < 0) {
+        throw std::system_error(errno, std::generic_category(), "Failed to reserve database page");
+    }
+    if (fsync(fileDescriptor) < 0) {
+        throw std::system_error(errno, std::generic_category(), "Failed to sync database page reservation");
+    }
+    return pageId;
+}
+
 uint32_t DiskManager::getPageCount() const {
     struct stat fileInfo {};
 

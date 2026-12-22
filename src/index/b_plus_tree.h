@@ -5,6 +5,7 @@
 #include "index/index_metadata_manager.h"
 #include "storage/page_allocator.h"
 #include "storage/buffer_pool_manager.h"
+#include "transaction/transaction_manager.h"
 
 using namespace std;
 
@@ -28,6 +29,10 @@ private:
 
     IndexMetadataManager metadataManager;
     IndexMetadata metadata;
+
+    // Optional WAL-backed transaction support. Legacy constructors leave this null.
+    TransactionManager* transactionManager = nullptr;
+    uint64_t activeTransactionId = 0;
 
     uint32_t rootPageId = INVALID_PAGE_ID;
 
@@ -61,35 +66,36 @@ private:
         return page;
     }
 
-    // Writes an index page into the buffer pool.
-    // The page is marked dirty and persisted later during eviction or flush().
+    // Writes an index page. During a transaction, the complete page image is
+    // recorded in the WAL before it is installed in the buffer pool.
     void writePage(const IndexPage& page) {
-
         if (page.header.pageId == INVALID_PAGE_ID) {
             throw runtime_error("Cannot write index page without page ID");
         }
 
-        // Serialize the page into its fixed-size disk representation.
         PageBuffer serialized = serializeIndexPage(page);
 
-        // Fetch the cached page or load it from disk.
-        PageBuffer* buffer =
-            bufferPool.fetchPage(page.header.pageId);
+        if (transactionManager != nullptr && activeTransactionId != 0) {
+            transactionManager->updatePage(
+                activeTransactionId,
+                bufferPool,
+                page.header.pageId,
+                serialized
+            );
+            return;
+        }
 
+        // Compatibility path for trees created with the legacy constructor.
+        PageBuffer* buffer = bufferPool.fetchPage(page.header.pageId);
         if (buffer == nullptr) {
             throw runtime_error("Buffer pool is full while writing index page");
         }
 
         try {
-            // Update the cached page.
             *buffer = serialized;
-
-            // Mark it dirty so the buffer pool knows it needs persistence.
             if (!bufferPool.markDirty(page.header.pageId)) {
                 throw runtime_error("Could not mark index page dirty");
             }
-
-            // Release the pin after modifying the page.
             if (!bufferPool.unpinPage(page.header.pageId)) {
                 throw runtime_error("Could not unpin index page");
             }
@@ -98,14 +104,74 @@ private:
             bufferPool.unpinPage(page.header.pageId);
             throw;
         }
+    }
 
-        // Do not synchronously write every individual modification.
-        // Dirty pages are persisted during eviction or flushAll().
+    // Persist a root change through the same WAL transaction as the page split.
+    void updateMetadataRoot(uint32_t newRootPageId) {
+        if (transactionManager != nullptr && activeTransactionId != 0) {
+            IndexMetadata updated = metadata;
+            updated.rootPageId = newRootPageId;
+            PageBuffer serialized = serializeIndexMetadata(updated);
+            transactionManager->updatePage(
+                activeTransactionId,
+                bufferPool,
+                metadata.pageId,
+                serialized
+            );
+            metadata = updated;
+        }
+        else {
+            metadataManager.updateRoot(metadata, newRootPageId);
+        }
+    }
+
+    template <typename Operation>
+    auto runWriteTransaction(Operation&& operation) -> decltype(operation()) {
+        if (transactionManager == nullptr) {
+            return operation();
+        }
+
+        if (activeTransactionId != 0) {
+            throw runtime_error("Nested B+ tree write transaction is not supported");
+        }
+
+        auto transaction = transactionManager->beginTransaction();
+        const uint64_t transactionId = transaction->getTransactionId();
+        const uint32_t originalRootPageId = rootPageId;
+        const IndexMetadata originalMetadata = metadata;
+        activeTransactionId = transactionId;
+
+        try {
+            auto result = operation();
+            activeTransactionId = 0;
+            transactionManager->commitTransaction(transactionId);
+            return result;
+        }
+        catch (...) {
+            activeTransactionId = 0;
+            rootPageId = originalRootPageId;
+            metadata = originalMetadata;
+            try {
+                transactionManager->abortTransaction(transactionId);
+            }
+            catch (...) {
+                // Preserve the original operation failure. Recovery will process
+                // any transaction whose abort could not be completed.
+            }
+            throw;
+        }
     }
 
     // Allocates and initializes a new index page.
     uint32_t allocateIndexPage(IndexPageType type) {
         uint32_t pageId = pageAllocator.allocatePage();
+
+        // A newly reserved page is zero-filled on disk. Create it in the
+        // buffer pool so transactional initialization never needs a disk read.
+        PageBuffer* newPage = bufferPool.createPage(pageId);
+        if (newPage == nullptr) {
+            throw runtime_error("Could not create index page in buffer pool");
+        }
 
         IndexPage page;
         page.header.pageId = pageId;
@@ -114,7 +180,16 @@ private:
         page.header.nextLeafPageId = INVALID_PAGE_ID;
         page.header.type = type;
 
-        writePage(page);
+        try {
+            writePage(page);
+            if (!bufferPool.unpinPage(pageId)) {
+                throw runtime_error("Could not release newly allocated index page");
+            }
+        }
+        catch (...) {
+            bufferPool.unpinPage(pageId);
+            throw;
+        }
 
         return pageId;
     }
@@ -177,7 +252,7 @@ private:
             writePage(newRoot);
 
             rootPageId = newRootPageId;
-            metadataManager.updateRoot(metadata, rootPageId);
+            updateMetadataRoot(rootPageId);
 
             return;
         }
@@ -304,57 +379,7 @@ private:
         );
     }
 
-public:
-    // Creates a new tree or reopens an existing tree using its metadata page.
-    BPlusTree(
-        PageAllocator& allocator,
-        BufferPoolManager& pool,
-        uint32_t indexId,
-        uint32_t metadataPageId = INVALID_PAGE_ID
-    )
-        : pageAllocator(allocator),
-          bufferPool(pool),
-          metadataManager(allocator, pool) {
-
-        if (metadataPageId == INVALID_PAGE_ID) {
-            // Create the first empty leaf page.
-            rootPageId = allocateIndexPage(IndexPageType::LEAF);
-
-            // Save the root page ID in persistent metadata.
-            metadata = metadataManager.createMetadata(
-                indexId,
-                rootPageId
-            );
-        }
-        else {
-            // Recover the existing root page ID.
-            if (!metadataManager.loadMetadata(
-                    metadataPageId,
-                    metadata)) {
-                throw runtime_error("Could not load B+ tree metadata");
-            }
-
-            if (metadata.indexId != indexId) {
-                throw runtime_error("B+ tree index ID mismatch");
-            }
-
-            rootPageId = metadata.rootPageId;
-
-            // Validate that the root page exists and is readable.
-            IndexPage root = readPage(rootPageId);
-
-            if (root.header.parentPageId != INVALID_PAGE_ID) {
-                throw runtime_error("Recovered B+ tree root has a parent");
-            }
-        }
-    }
-
-    // Prevent accidental shallow copies.
-    BPlusTree(const BPlusTree&) = delete;
-    BPlusTree& operator=(const BPlusTree&) = delete;
-
-    // Inserts a unique key and its packed 64-bit record location.
-    bool insert(const Key& key, const Value& value) {
+    bool insertImpl(const Key& key, const Value& value) {
         uint32_t leafPageId = findLeafPage(key);
         IndexPage leaf = readPage(leafPageId);
 
@@ -402,6 +427,162 @@ public:
         return true;
     }
 
+    bool eraseImpl(const Key& key) {
+        // Find the leaf that should contain the key.
+        uint32_t leafPageId = findLeafPage(key);
+        IndexPage leaf = readPage(leafPageId);
+
+        size_t position = 0;
+        while (position < leaf.header.keyCount &&
+               leaf.leafEntries[position].key < key) {
+            position++;
+        }
+
+        if (position == leaf.header.keyCount ||
+            leaf.leafEntries[position].key != key) {
+            return false;
+        }
+
+        for (size_t i = position; i + 1 < leaf.header.keyCount; i++) {
+            leaf.leafEntries[i] = leaf.leafEntries[i + 1];
+        }
+
+        leaf.header.keyCount--;
+        writePage(leaf);
+        return true;
+    }
+
+    template <typename Operation>
+    auto runInExternalTransaction(
+        uint64_t transactionId,
+        Operation&& operation
+    ) -> decltype(operation()) {
+        if (transactionManager == nullptr || transactionId == 0) {
+            throw logic_error(
+                "External B+ tree transactions require a TransactionManager and active transaction ID"
+            );
+        }
+        if (activeTransactionId != 0) {
+            throw logic_error("B+ tree already has an active write transaction");
+        }
+
+        const uint32_t originalRootPageId = rootPageId;
+        const IndexMetadata originalMetadata = metadata;
+        activeTransactionId = transactionId;
+        try {
+            auto result = operation();
+            activeTransactionId = 0;
+            return result;
+        } catch (...) {
+            activeTransactionId = 0;
+            rootPageId = originalRootPageId;
+            metadata = originalMetadata;
+            throw;
+        }
+    }
+
+public:
+    // Creates a new tree or reopens an existing tree using its metadata page.
+    BPlusTree(
+        PageAllocator& allocator,
+        BufferPoolManager& pool,
+        uint32_t indexId,
+        uint32_t metadataPageId = INVALID_PAGE_ID
+    )
+        : pageAllocator(allocator),
+          bufferPool(pool),
+          metadataManager(allocator, pool) {
+
+        if (metadataPageId == INVALID_PAGE_ID) {
+            // Create the first empty leaf page.
+            rootPageId = allocateIndexPage(IndexPageType::LEAF);
+
+            // Save the root page ID in persistent metadata.
+            metadata = metadataManager.createMetadata(
+                indexId,
+                rootPageId
+            );
+        }
+        else {
+            // Recover the existing root page ID.
+            if (!metadataManager.loadMetadata(
+                    metadataPageId,
+                    metadata)) {
+                throw runtime_error("Could not load B+ tree metadata");
+            }
+
+            if (metadata.indexId != indexId) {
+                throw runtime_error("B+ tree index ID mismatch");
+            }
+
+            rootPageId = metadata.rootPageId;
+
+            // Validate that the root page exists and is readable.
+            IndexPage root = readPage(rootPageId);
+
+            if (root.header.parentPageId != INVALID_PAGE_ID) {
+                throw runtime_error("Recovered B+ tree root has a parent");
+            }
+        }
+    }
+
+    // WAL-backed constructor. The TransactionManager must share the database's
+    // WalManager and the buffer pool must have that same WAL manager attached.
+    BPlusTree(
+        PageAllocator& allocator,
+        BufferPoolManager& pool,
+        TransactionManager& transactions,
+        uint32_t indexId,
+        uint32_t metadataPageId = INVALID_PAGE_ID
+    )
+        : pageAllocator(allocator),
+          bufferPool(pool),
+          metadataManager(allocator, pool),
+          transactionManager(&transactions) {
+
+        if (metadataPageId == INVALID_PAGE_ID) {
+            // Initial tree creation is bootstrap work. Subsequent mutations,
+            // including root changes, are WAL-backed.
+            rootPageId = allocateIndexPage(IndexPageType::LEAF);
+            metadata = metadataManager.createMetadata(indexId, rootPageId);
+        }
+        else {
+            if (!metadataManager.loadMetadata(metadataPageId, metadata)) {
+                throw runtime_error("Could not load B+ tree metadata");
+            }
+            if (metadata.indexId != indexId) {
+                throw runtime_error("B+ tree index ID mismatch");
+            }
+            rootPageId = metadata.rootPageId;
+            IndexPage root = readPage(rootPageId);
+            if (root.header.parentPageId != INVALID_PAGE_ID) {
+                throw runtime_error("Recovered B+ tree root has a parent");
+            }
+        }
+    }
+
+    // Prevent accidental shallow copies.
+    BPlusTree(const BPlusTree&) = delete;
+    BPlusTree& operator=(const BPlusTree&) = delete;
+
+    // Inserts a key in its own transaction for standalone callers.
+    bool insert(const Key& key, const Value& value) {
+        return runWriteTransaction([&]() {
+            return insertImpl(key, value);
+        });
+    }
+
+    // Adds an index entry to a transaction owned by the caller.
+    bool insertInTransaction(
+        const Key& key,
+        const Value& value,
+        uint64_t transactionId
+    ) {
+        return runInExternalTransaction(transactionId, [&]() {
+            return insertImpl(key, value);
+        });
+    }
+
     // Splits a leaf containing one entry more than its page capacity.
     void splitOverflowLeaf(
         IndexPage& leaf,
@@ -447,38 +628,21 @@ public:
         );
     }
 
-    // Deletes a key from its leaf without merging or redistributing pages.
+    // Deletes a key in its own transaction for standalone callers.
     bool erase(const Key& key) {
-        // Find the leaf that should contain the key.
-        uint32_t leafPageId = findLeafPage(key);
-        IndexPage leaf = readPage(leafPageId);
+        return runWriteTransaction([&]() {
+            return eraseImpl(key);
+        });
+    }
 
-        // Locate the key in the sorted leaf entries.
-        size_t position = 0;
-
-        while (position < leaf.header.keyCount &&
-               leaf.leafEntries[position].key < key) {
-            position++;
-        }
-
-        // The key does not exist.
-        if (position == leaf.header.keyCount ||
-            leaf.leafEntries[position].key != key) {
-            return false;
-        }
-
-        // Shift later entries left to fill the deleted entry's position.
-        for (size_t i = position; i + 1 < leaf.header.keyCount; i++) {
-            leaf.leafEntries[i] = leaf.leafEntries[i + 1];
-        }
-
-        // Reduce the number of keys stored in this leaf.
-        leaf.header.keyCount--;
-
-        // Persist the modified leaf page.
-        writePage(leaf);
-
-        return true;
+    // Removes an index entry from a transaction owned by the caller.
+    bool eraseInTransaction(
+        const Key& key,
+        uint64_t transactionId
+    ) {
+        return runInExternalTransaction(transactionId, [&]() {
+            return eraseImpl(key);
+        });
     }
 
     // Searches for a key and returns its packed 64-bit record location.
